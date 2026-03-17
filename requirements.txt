@@ -1,0 +1,13 @@
+requests
+pandas
+python-dotenv
+schedule
+growwapi
+pyotp
+yfinance
+feedparser
+beautifulsoup4
+ta
+plotly
+numpy
+python-telegram-bot
