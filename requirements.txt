@@ -11,3 +11,4 @@ ta
 plotly
 numpy
 python-telegram-bot
+supabase
