@@ -49,6 +49,7 @@ except ImportError:
 
 import yfinance as yf
 import pandas as pd
+from db import db
 
 # ============================================
 # CONFIG
@@ -275,6 +276,10 @@ async def _run_scanner(update, mode):
             )
             return
 
+        # Save signals to database
+        if db.is_connected():
+            db.save_signals_batch(trades)
+
         # Send each trade
         for i, t in enumerate(trades[:5], 1):
             type_icon = "🔥" if t["type"] == "BTST" else "📈"
@@ -405,6 +410,10 @@ async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data["open"].append(trade)
     save_trades(data)
 
+    # Save to Supabase
+    if db.is_connected():
+        db.save_trade(trade)
+
     msg = f"""✅ *Paper Trade Logged!*
 
 📊 {symbol}
@@ -492,6 +501,18 @@ async def cmd_sell(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data["closed"].append(trade)
     data["capital"] += pnl
     save_trades(data)
+
+    # Save to Supabase
+    if db.is_connected():
+        db.save_trade({
+            "symbol": trade["symbol"],
+            "type": trade.get("type", ""),
+            "entry_price": trade["entry_price"],
+            "qty": trade["qty"],
+            "stop_loss": trade["stop_loss"],
+            "target": trade["target"],
+            "source": "telegram",
+        })
 
     icon = "🟢" if pnl > 0 else "🔴"
     sign = "+" if pnl > 0 else ""
