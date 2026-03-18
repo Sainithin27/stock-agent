@@ -1,1 +1,1 @@
-worker: python telegram_bot.py
+worker: worker: python auto_intelligence.py
