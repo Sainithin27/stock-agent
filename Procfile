@@ -1,1 +1,1 @@
-worker: worker: python auto_intelligence.py
+worker: python auto_intelligence.py
