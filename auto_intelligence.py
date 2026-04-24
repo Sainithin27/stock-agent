@@ -16,8 +16,16 @@
 #     are moving, WHY (news vs institutions), portfolio
 #     holdings check, new buy recommendations.
 #
+#   11:45 AM IST → 06:15 AM UTC  Mid-morning check
+#     Market 2.5 hrs in. Nifty pulse + portfolio movers
+#     (>3% moves flagged). Quick situational awareness.
+#
 #   01:00 PM IST → 07:30 AM UTC  Mid-day scan
 #     Only fires if strong signals (score ≥ 5) detected.
+#
+#   03:00 PM IST → 09:30 AM UTC  Pre-close check
+#     30 min before market close. Full portfolio snapshot,
+#     exit alerts (down >2% or up >4%), watchlist status.
 #
 #   03:30 PM IST → 10:00 AM UTC  End-of-day summary
 #     Full portfolio P&L, day performance, tomorrow's picks.
@@ -89,6 +97,40 @@ try:
 except:
     DB_OK = False
 
+try:
+    from portfolio_db import (get_portfolio, upsert_holding, save_recommendation,
+                               get_open_recommendations, resolve_recommendation,
+                               get_performance_stats, sync_from_groww)
+    PORTFOLIO_DB_OK = True
+except ImportError:
+    PORTFOLIO_DB_OK = False
+    def get_portfolio(): return []
+    def save_recommendation(*a, **k): return None
+    def get_performance_stats(): return None
+    def sync_from_groww(): return []
+
+try:
+    from angel_data import get_ltp, get_quote, get_historical, is_angel_active, angel_status_line
+    ANGEL_OK = True
+except ImportError:
+    ANGEL_OK = False
+    def get_ltp(s): return None
+    def get_quote(s): return None
+    def get_historical(s, days=250): return pd.DataFrame()
+    def is_angel_active(): return False
+    def angel_status_line(): return "⚠️ angel_data.py not found"
+
+try:
+    from nse_data import (get_option_chain, get_nifty_pcr, get_sector_performance,
+                          get_stock_sector, STOCK_SECTOR)
+    NSE_DATA_OK = True
+except ImportError:
+    NSE_DATA_OK = False
+    def get_option_chain(s): return None
+    def get_nifty_pcr(): return None
+    def get_sector_performance(): return {}
+    def get_stock_sector(s): return None
+
 # ============================================
 # CONFIG
 # ============================================
@@ -103,6 +145,11 @@ if not BOT_TOKEN or not CHAT_ID:
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+# Stores last set of recommendations so user can buy by number
+LAST_RECOMMENDATIONS = []  # list of dicts: {num, symbol, price, sl, t1, t2, type, hold}
+# Conversation state for interactive buy flow
+PENDING_TRADES = {}  # chat_id → {step, symbol, price, rec}
 
 # ============================================
 # STOCK UNIVERSE
@@ -221,12 +268,61 @@ MY_PORTFOLIO = [
 
 PORTFOLIO_INVESTED = 226938.67   # Update when you trade
 
+
+def get_active_portfolio():
+    """Returns portfolio from Supabase if available, else hardcoded MY_PORTFOLIO."""
+    if PORTFOLIO_DB_OK:
+        db_holdings = get_portfolio()
+        if db_holdings:
+            # Convert Supabase format to MY_PORTFOLIO format
+            return [
+                {
+                    "symbol": f"{h['symbol']}.NS",
+                    "name":   h.get("name", h["symbol"]),
+                    "qty":    h.get("qty", 0),
+                    "avg":    float(h.get("avg_price", 0)),
+                }
+                for h in db_holdings if h.get("qty", 0) > 0
+            ]
+    return MY_PORTFOLIO  # fallback to hardcoded
+
+
 # ============================================
 # WATCHLIST TRACKING
 # When the bot recommends a stock and you say "I'll buy this",
 # type /wbuy SYMBOL PRICE  — it saves here and checks every 15 min.
 # Storage: data/watchlist_buys.json
 # ============================================
+
+# Nifty benchmark cache (refreshed hourly)
+_NIFTY_CACHE = {"data": None, "ts": 0}
+
+def _get_nifty_close():
+    """Returns Nifty 50 close series, cached for 1 hour."""
+    global _NIFTY_CACHE
+    now_ts = time.time()
+    if _NIFTY_CACHE["data"] is None or now_ts - _NIFTY_CACHE["ts"] > 3600:
+        try:
+            nf = yf.download("^NSEI", period="60d", interval="1d", progress=False)
+            if isinstance(nf.columns, pd.MultiIndex):
+                nf.columns = nf.columns.get_level_values(0)
+            _NIFTY_CACHE["data"] = nf["Close"]
+            _NIFTY_CACHE["ts"]   = now_ts
+        except: pass
+    return _NIFTY_CACHE["data"]
+
+# Sector performance cache (refreshed every 30 min)
+_SECTOR_CACHE = {"data": {}, "ts": 0}
+
+def _get_sector_data():
+    """Returns sector performance dict, cached 30 min."""
+    global _SECTOR_CACHE
+    if time.time() - _SECTOR_CACHE["ts"] < 1800 and _SECTOR_CACHE["data"]:
+        return _SECTOR_CACHE["data"]
+    data = get_sector_performance()
+    if data:
+        _SECTOR_CACHE = {"data": data, "ts": time.time()}
+    return _SECTOR_CACHE["data"]
 
 WATCHLIST_FILE = "data/watchlist_buys.json"
 
@@ -289,12 +385,16 @@ def check_watchlist_positions():
 
     for pos in active:
         try:
-            d = yf.download(pos["ticker"], period="1d", interval="1m", progress=False)
-            if isinstance(d.columns, pd.MultiIndex):
-                d.columns = d.columns.get_level_values(0)
-            if d.empty:
-                continue
-            ltp = float(d["Close"].iloc[-1])
+            # Try Angel One live price first; fall back to yfinance if unavailable
+            symbol_clean = pos["ticker"].replace(".NS", "").replace(".BO", "")
+            ltp = get_ltp(symbol_clean)
+            if ltp is None:
+                d = yf.download(pos["ticker"], period="1d", interval="1m", progress=False)
+                if isinstance(d.columns, pd.MultiIndex):
+                    d.columns = d.columns.get_level_values(0)
+                if d.empty:
+                    continue
+                ltp = float(d["Close"].iloc[-1])
             bp  = float(pos["buy_price"])
             chg = round((ltp - bp) / bp * 100, 2)
 
@@ -452,9 +552,45 @@ def _safe(val):
         return None
 
 
-# ============================================
-# INDICATOR ENGINE  (used by all tasks)
-# ============================================
+def calculate_position_size(price, sl, capital_options=None):
+    """
+    Calculate position sizing math for a trade.
+    Shows how many shares to buy for different risk amounts.
+
+    Args:
+        price: entry price
+        sl: stop loss price
+        capital_options: list of capital amounts to calculate for
+    Returns: dict with sizing info
+    """
+    if capital_options is None:
+        capital_options = [5000, 10000, 25000, 50000]
+
+    risk_per_share = abs(price - sl)
+    risk_pct = round(risk_per_share / price * 100, 2) if price > 0 else 0
+
+    sizing = []
+    for capital in capital_options:
+        if risk_per_share > 0:
+            qty = int(capital / risk_per_share)  # shares to risk that capital on SL
+            qty = max(1, qty)
+            total_inv = round(qty * price, 0)
+            actual_risk = round(qty * risk_per_share, 0)
+            sizing.append({
+                "risk_capital": capital,
+                "qty": qty,
+                "total_investment": total_inv,
+                "actual_risk": actual_risk,
+            })
+
+    return {
+        "price": price,
+        "sl": sl,
+        "risk_per_share": round(risk_per_share, 2),
+        "risk_pct": risk_pct,
+        "sizing": sizing,
+    }
+
 
 def compute_indicators(df):
     """Add 20+ technical indicators to a daily OHLCV dataframe."""
@@ -514,14 +650,28 @@ def compute_indicators(df):
         df["MFI"] = MFIIndicator(high, low, close, volume, 14).money_flow_index()
         df["CMF"] = ChaikinMoneyFlowIndicator(high, low, close, volume).chaikin_money_flow()
 
+    # Pivot Points (classic, using previous day H/L/C)
+    pivot        = (df["High"].shift(1) + df["Low"].shift(1) + df["Close"].shift(1)) / 3
+    df["PIVOT"]  = pivot
+    df["R1"]     = 2 * pivot - df["Low"].shift(1)
+    df["S1"]     = 2 * pivot - df["High"].shift(1)
+    df["R2"]     = pivot + (df["High"].shift(1) - df["Low"].shift(1))
+    df["S2"]     = pivot - (df["High"].shift(1) - df["Low"].shift(1))
+
+    # 52-Week High/Low position
+    df["HIGH_52W"]  = df["Close"].rolling(252, min_periods=50).max()
+    df["LOW_52W"]   = df["Close"].rolling(252, min_periods=50).min()
+    df["RANGE_POS"] = (df["Close"] - df["LOW_52W"]) / (df["HIGH_52W"] - df["LOW_52W"] + 0.001)
+
     return df
 
 
-def score_stock(df):
+def score_stock(df, pcr_data=None):
     """
     Multi-factor scoring system.
     Returns (score, reasons_list).
     Positive = bullish, Negative = bearish.
+    pcr_data: optional dict from get_option_chain() — adds NSE options PCR layer.
     """
     if len(df) < 30:
         return 0, []
@@ -650,6 +800,90 @@ def score_stock(df):
                     score -= 1; reasons.append("OBV divergence — price up but volume declining (weak rally)")
                 elif not price_up and obv_up:
                     score += 2; reasons.append("Positive OBV divergence — accumulation during price dip")
+
+    # --- Pivot Point proximity ---
+    pivot_val = _safe(L.get("PIVOT"))
+    s1_val    = _safe(L.get("S1"))
+    s2_val    = _safe(L.get("S2"))
+    r1_val    = _safe(L.get("R1"))
+    r2_val    = _safe(L.get("R2"))
+    if s1_val and abs(price - s1_val) / price < 0.012:
+        score += 1; reasons.append(f"Near Pivot S1 (Rs{s1_val:.0f}) — bounce zone")
+    elif s2_val and abs(price - s2_val) / price < 0.012:
+        score += 2; reasons.append(f"At Pivot S2 (Rs{s2_val:.0f}) — strong support")
+    if r1_val and abs(price - r1_val) / price < 0.012:
+        score -= 1; reasons.append(f"Near Pivot R1 (Rs{r1_val:.0f}) — resistance overhead")
+    elif r2_val and abs(price - r2_val) / price < 0.012:
+        score -= 1; reasons.append(f"Near Pivot R2 (Rs{r2_val:.0f}) — strong resistance")
+
+    # --- 52-Week Range Position ---
+    rp = _safe(L.get("RANGE_POS"))
+    h52 = _safe(L.get("HIGH_52W"))
+    l52 = _safe(L.get("LOW_52W"))
+    if rp is not None:
+        if rp < 0.15:
+            score += 2; reasons.append(f"Near 52-week LOW (Rs{l52:.0f}) — deep value zone")
+        elif rp > 0.9:
+            if vr and vr > 1.5:
+                score += 2; reasons.append(f"Near 52-week HIGH (Rs{h52:.0f}) with volume — breakout momentum")
+            else:
+                score -= 1; reasons.append(f"Near 52-week HIGH (Rs{h52:.0f}) — resistance, wait for breakout confirm")
+        elif 0.4 < rp < 0.65:
+            reasons.append(f"Mid-range position ({rp*100:.0f}% of 52w range) — balanced zone")
+
+    # --- RSI Divergence Detection ---
+    rsi_series   = df["RSI"].tail(10) if "RSI" in df.columns else None
+    close_series = df["Close"].tail(10)
+    if rsi_series is not None and len(rsi_series) >= 8:
+        try:
+            # Find local lows in price and RSI
+            price_low_idx = close_series.idxmin()
+            price_high_idx = close_series.idxmax()
+            rsi_at_price_low  = _safe(rsi_series.loc[price_low_idx])  if price_low_idx in rsi_series.index else None
+            rsi_at_price_high = _safe(rsi_series.loc[price_high_idx]) if price_high_idx in rsi_series.index else None
+            rsi_low  = _safe(rsi_series.min())
+            rsi_high = _safe(rsi_series.max())
+            rsi_last = _safe(rsi_series.iloc[-1])
+            price_last = float(close_series.iloc[-1])
+            price_first = float(close_series.iloc[0])
+            rsi_first  = _safe(rsi_series.iloc[0])
+            # Bullish divergence: price lower, RSI higher
+            if price_last < price_first and rsi_last and rsi_first and rsi_last > rsi_first + 3:
+                score += 2; reasons.append("Bullish RSI divergence — price falling but RSI rising, reversal likely")
+            # Bearish divergence: price higher, RSI lower
+            elif price_last > price_first and rsi_last and rsi_first and rsi_last < rsi_first - 3:
+                score -= 2; reasons.append("Bearish RSI divergence — price rising but RSI falling, momentum fading")
+        except: pass
+
+    # --- Relative Strength vs Nifty (20-day) ---
+    try:
+        nifty_close = _get_nifty_close()
+        if nifty_close is not None and len(df) >= 20:
+            stock_ret = (float(df["Close"].iloc[-1]) / float(df["Close"].iloc[-20]) - 1) * 100
+            nifty_ret = (float(nifty_close.iloc[-1]) / float(nifty_close.iloc[-20]) - 1) * 100
+            rel_str   = round(stock_ret - nifty_ret, 1)
+            if rel_str > 6:
+                score += 1; reasons.append(f"Outperforming Nifty by {rel_str:.1f}% over 20 days — strong RS")
+            elif rel_str < -6:
+                score -= 1; reasons.append(f"Underperforming Nifty by {abs(rel_str):.1f}% — weak RS")
+    except: pass
+
+    # --- AI News Sentiment Score ---
+    # This is passed in via deep_analyze/post_opening_scan if available
+    # Uses the ai_score field from fetch_stock_news enrichment
+
+    # --- NSE Options PCR (if available) ---
+    if pcr_data:
+        pcr = pcr_data.get("pcr", 1.0)
+        sig = pcr_data.get("oi_signal", "NEUTRAL")
+        if sig == "STRONGLY_BULLISH":
+            score += 2; reasons.append(f"🏦 PCR {pcr:.2f} — institutional floor forming, strongly bullish OI")
+        elif sig == "BULLISH":
+            score += 1; reasons.append(f"🏦 PCR {pcr:.2f} — put writers active, bullish OI buildup")
+        elif sig == "BEARISH":
+            score -= 1; reasons.append(f"🏦 PCR {pcr:.2f} — call writers dominant, bearish signal")
+        elif sig == "STRONGLY_BEARISH":
+            score -= 2; reasons.append(f"🏦 PCR {pcr:.2f} — very bearish OI, avoid")
 
     return score, reasons
 
@@ -810,7 +1044,91 @@ def fetch_stock_news(clean_name):
         except:
             continue
 
+    # AI sentiment scoring for the batch
+    if results:
+        sentiment_result = ai_sentiment_score(results, clean_name)
+        for item in results:
+            item["ai_score"]    = sentiment_result["score"]
+            item["ai_summary"]  = sentiment_result["summary"]
+            item["ai_catalyst"] = sentiment_result["catalyst"]
+        results[0]["is_key_news"] = True  # mark top item
+
     return results
+
+
+def ai_sentiment_score(headlines, stock_name):
+    """
+    Use Claude AI to score sentiment of news headlines for a specific stock.
+    Returns: {"score": float (-1 to +1), "summary": str, "key_news": str}
+    Falls back to keyword scoring if Claude API unavailable.
+    """
+    if not ANTHROPIC_KEY or not headlines:
+        return _keyword_sentiment(headlines)
+
+    headlines_text = "\n".join([f"- {h['title']}" for h in headlines[:8]])
+    prompt = f"""You are an expert Indian stock market analyst with 15+ years experience.
+
+Analyze these news headlines for {stock_name} and provide sentiment analysis:
+
+{headlines_text}
+
+Respond in this EXACT format (no extra text):
+SCORE: [number from -1.0 to +1.0, where -1=very bearish, 0=neutral, +1=very bullish]
+SUMMARY: [one sentence explaining the overall sentiment]
+KEY_NEWS: [the single most impactful headline and why it matters for the stock price]
+CATALYST: [BULLISH/BEARISH/NEUTRAL]
+TIMEFRAME: [SHORT_TERM/MEDIUM_TERM/LONG_TERM impact]"""
+
+    try:
+        result = ai_call(prompt, max_tokens=300, timeout=30)
+        lines = result.strip().split("\n")
+        parsed = {}
+        for line in lines:
+            if ":" in line:
+                key, val = line.split(":", 1)
+                parsed[key.strip()] = val.strip()
+
+        score = float(parsed.get("SCORE", 0))
+        score = max(-1.0, min(1.0, score))  # clamp
+        return {
+            "score":     score,
+            "summary":   parsed.get("SUMMARY", "No summary"),
+            "key_news":  parsed.get("KEY_NEWS", ""),
+            "catalyst":  parsed.get("CATALYST", "NEUTRAL"),
+            "timeframe": parsed.get("TIMEFRAME", "SHORT_TERM"),
+            "source":    "claude_ai",
+        }
+    except Exception as e:
+        logger.warning(f"AI sentiment failed for {stock_name}: {e}")
+        return _keyword_sentiment(headlines)
+
+
+def _keyword_sentiment(headlines):
+    """Fallback keyword-based sentiment when Claude AI unavailable."""
+    if not headlines:
+        return {"score": 0, "summary": "No news", "key_news": "", "catalyst": "NEUTRAL", "timeframe": "SHORT_TERM", "source": "keyword"}
+
+    positive_words = ["surge", "jump", "rally", "gain", "record", "strong", "beat", "profit",
+                      "growth", "upgrade", "buy", "bullish", "dividend", "win", "order", "contract",
+                      "expansion", "launch", "partnership", "milestone", "breakthrough"]
+    negative_words = ["fall", "drop", "decline", "loss", "miss", "weak", "downgrade", "sell",
+                      "bearish", "cut", "reduce", "penalty", "fraud", "debt", "risk", "concern",
+                      "probe", "investigation", "exit", "resign", "delay", "recall"]
+
+    pos = sum(1 for h in headlines for w in positive_words if w in h["title"].lower())
+    neg = sum(1 for h in headlines for w in negative_words if w in h["title"].lower())
+    total = pos + neg
+    score = (pos - neg) / max(total, 1)
+
+    sentiment = "BULLISH" if score > 0.2 else "BEARISH" if score < -0.2 else "NEUTRAL"
+    return {
+        "score":     round(score, 2),
+        "summary":   f"{pos} positive, {neg} negative signals in {len(headlines)} headlines",
+        "key_news":  headlines[0]["title"] if headlines else "",
+        "catalyst":  sentiment,
+        "timeframe": "SHORT_TERM",
+        "source":    "keyword",
+    }
 
 
 def analyze_geopolitical(news_items):
@@ -932,6 +1250,13 @@ def premarket_brief():
     sector impacts, portfolio status, top stock picks, Claude AI outlook.
     """
     logger.info("Running pre-market brief (9:00 AM IST)...")
+
+    # Sync portfolio from Groww every morning
+    if PORTFOLIO_DB_OK:
+        try:
+            sync_from_groww()
+        except: pass
+
     t = now_ist()
 
     msg  = "☀ PRE-MARKET BRIEF\n"
@@ -1005,6 +1330,23 @@ def premarket_brief():
             msg += f"   Support: {sup:,.0f} | Resistance: {res:,.0f}\n"
     except: pass
 
+    # ── 3b. NIFTY PCR ──────────────────────────────
+    nifty_pcr = get_nifty_pcr()
+    if nifty_pcr:
+        pcr_val  = nifty_pcr["pcr"]
+        pcr_mood = "Bullish" if pcr_val > 1.1 else "Bearish" if pcr_val < 0.8 else "Neutral"
+        msg += f"\n📐 Nifty PCR: {pcr_val:.2f} — Market sentiment: {pcr_mood}\n"
+
+    # ── 3c. SECTOR PERFORMANCE ─────────────────────
+    sector_data = _get_sector_data()
+    if sector_data:
+        msg += "\n📊 SECTOR PERFORMANCE:\n"
+        sorted_sectors = sorted(sector_data.items(), key=lambda x: x[1].get("change_pct", 0), reverse=True)
+        for name, info in sorted_sectors:
+            chg  = info.get("change_pct", 0)
+            icon = "🟢" if chg >= 0 else "🔴"
+            msg += f"  {icon} {name.replace('NIFTY ','')}: {chg:+.2f}%\n"
+
     # ── 4. NEWS & GEOPOLITICAL ─────────────────────
     msg += "\n📰 LATEST NEWS & TRIGGERS:\n"
     all_news = fetch_all_news(max_items=30)
@@ -1036,7 +1378,7 @@ def premarket_brief():
     port_current = 0.0
     port_alerts  = []
     try:
-        for h in MY_PORTFOLIO[:15]:   # top 15 for speed in pre-market
+        for h in get_active_portfolio()[:15]:   # top 15 for speed in pre-market
             try:
                 d = yf.download(h["symbol"], period="2d", interval="1d", progress=False)
                 if isinstance(d.columns, pd.MultiIndex):
@@ -1267,7 +1609,7 @@ def post_opening_scan():
     # ── A. PORTFOLIO HOLDINGS ALERT ────────────────
     msg += "💼 YOUR HOLDINGS STATUS:\n"
     holding_alerts = []
-    for h in MY_PORTFOLIO:
+    for h in get_active_portfolio():
         try:
             d = yf.download(h["symbol"], period="2d", interval="1d", progress=False)
             if isinstance(d.columns, pd.MultiIndex):
@@ -1313,6 +1655,21 @@ def post_opening_scan():
             df = df.reset_index()
             df = compute_indicators(df)
             score, reasons = score_stock(df)
+
+            # Sector context filter — don't recommend against sector trend
+            _clean_tmp = sym.replace(".NS", "")
+            _sector_name = get_stock_sector(_clean_tmp)
+            if _sector_name:
+                _sector_data = _get_sector_data()
+                if _sector_name in _sector_data:
+                    _sector_chg = _sector_data[_sector_name].get("change_pct", 0)
+                    if _sector_chg < -1.5:
+                        score -= 2  # sector is bearish, penalise stock
+                        reasons.append(f"⚠️ Sector ({_sector_name}) down {_sector_chg:.1f}% — headwind")
+                    elif _sector_chg > 1.5:
+                        score += 1  # sector tailwind
+                        reasons.append(f"✅ Sector ({_sector_name}) up {_sector_chg:.1f}% — tailwind")
+
             if score < 3: continue
 
             L     = df.iloc[-1]
@@ -1339,9 +1696,26 @@ def post_opening_scan():
 
             clean      = sym.replace(".NS", "")
             patterns   = detect_candlestick_patterns(df)
+
+            # AI-powered sentiment scoring
             stock_news = fetch_stock_news(clean)
-            news_sent  = sum(1 for n in stock_news if n["sentiment"] == "POSITIVE") - \
-                         sum(1 for n in stock_news if n["sentiment"] == "NEGATIVE")
+            if stock_news and stock_news[0].get("ai_score") is not None:
+                ai_sent_score = stock_news[0]["ai_score"]  # -1 to +1
+                news_sent = ai_sent_score  # use AI score directly
+                if ai_sent_score > 0.3:
+                    score += 2
+                    reasons.append(f"📰 AI: Bullish news sentiment ({ai_sent_score:+.2f}) — {stock_news[0].get('ai_catalyst','')}")
+                elif ai_sent_score > 0.1:
+                    score += 1
+                    reasons.append(f"📰 AI: Mildly positive news ({ai_sent_score:+.2f})")
+                elif ai_sent_score < -0.3:
+                    score -= 2
+                    reasons.append(f"📰 AI: Bearish news ({ai_sent_score:+.2f}) — avoid")
+                elif ai_sent_score < -0.1:
+                    score -= 1
+            else:
+                news_sent = sum(1 for n in stock_news if n["sentiment"] == "POSITIVE") - \
+                            sum(1 for n in stock_news if n["sentiment"] == "NEGATIVE")
 
             # WHY is it moving?
             move_type, move_reason = _detect_move_reason(sym, clean, df, stock_news)
@@ -1398,6 +1772,9 @@ def post_opening_scan():
                 msg += f"  Pattern: {tr['patterns'][0]}\n"
             for n in tr["stock_news"][:1]:
                 msg += f"  News [{n['sentiment']}]: {n['title'][:65]}\n"
+            sizing_str = format_position_sizing(tr["price"], tr["sl"], tr["t1"], tr.get("t2"))
+            if sizing_str:
+                msg += sizing_str
             msg += f"  👉 To track this buy: /wbuy {tr['symbol']} {tr['price']}\n\n"
 
         msg += f"Scanned {len(ALL_STOCKS)} stocks. {len(confirmed)} passed all filters.\n"
@@ -1410,6 +1787,27 @@ def post_opening_scan():
         for tr in confirmed[:6]:
             try: db.save_signal(tr)
             except: pass
+
+    if PORTFOLIO_DB_OK:
+        for tr in confirmed[:6]:
+            save_recommendation(
+                symbol=tr["symbol"], entry_price=tr["price"],
+                sl=tr["sl"], target1=tr["t1"], target2=tr["t2"],
+                trade_type=tr["type"], score=tr["score"],
+                reasons=tr.get("reasons", [])
+            )
+
+    # Store recommendations for interactive buy flow
+    global LAST_RECOMMENDATIONS
+    LAST_RECOMMENDATIONS = [
+        {"num": i, "symbol": tr["symbol"], "price": tr["price"],
+         "sl": tr["sl"], "t1": tr["t1"], "t2": tr["t2"],
+         "type": tr["type"], "hold": tr["hold"]}
+        for i, tr in enumerate(confirmed[:6], 1)
+    ]
+
+    if confirmed:
+        msg += "\n💡 Reply with a number (1-6) to track a buy instantly."
 
     send_telegram_plain(msg)
     logger.info(f"Post-opening scan sent. {len(confirmed)} trades found.")
@@ -1455,154 +1853,131 @@ def midday_scan():
 
 def eod_summary():
     """
-    Runs at 3:30 PM IST — exactly at market close.
-    Full portfolio P&L, day performance, market movers,
-    watchlist position status, tomorrow's swing picks.
+    Runs at 3:30 PM IST (10:00 UTC) — market closed.
+    Full portfolio P&L, today's picks performance, tomorrow's top picks.
     """
     logger.info("Running EOD summary (3:30 PM IST)...")
     t = now_ist()
+    de_time, de_label = now_german()
 
     msg  = "🌙 END OF DAY SUMMARY\n"
-    msg += f"📅 {t.strftime('%A, %d %b %Y')} IST\n"
+    msg += f"📅 {t.strftime('%A, %d %b %Y')} | Market Closed\n"
+    msg += f"🇩🇪 {de_time.strftime('%I:%M %p')} {de_label}\n"
     msg += "━" * 32 + "\n\n"
 
-    # ── 1. NIFTY CLOSE ─────────────────────────────
-    try:
-        ni = yf.download("^NSEI", period="2d", interval="1d", progress=False)
-        if isinstance(ni.columns, pd.MultiIndex):
-            ni.columns = ni.columns.get_level_values(0)
-        if len(ni) >= 2:
-            c = float(ni["Close"].iloc[-1]); p = float(ni["Close"].iloc[-2])
-            chg = round((c / p - 1) * 100, 2)
-            msg += f"{'🟢' if chg >= 0 else '🔴'} Nifty 50 closed: {c:,.0f} ({chg:+.2f}%)\n\n"
-    except: pass
-
-    # ── 2. YOUR PORTFOLIO — FULL P&L TODAY ─────────
-    msg += "💼 YOUR PORTFOLIO TODAY:\n"
-    port_rows   = []
-    port_cur    = 0.0
-    day_gain    = 0.0
-    best_stock  = None; best_chg  = -999
-    worst_stock = None; worst_chg = 999
-
-    for h in MY_PORTFOLIO:
+    # ── 1. INDEX PERFORMANCE ──
+    msg += "📊 INDEX PERFORMANCE:\n"
+    for name, ticker in [("Nifty 50", "^NSEI"), ("Sensex", "^BSESN"), ("Bank Nifty", "^NSEBANK")]:
         try:
-            d = yf.download(h["symbol"], period="3d", interval="1d", progress=False)
-            if isinstance(d.columns, pd.MultiIndex):
-                d.columns = d.columns.get_level_values(0)
-            if len(d) < 2: continue
-            ltp  = float(d["Close"].iloc[-1])
-            prev = float(d["Close"].iloc[-2])
-            dchg = round((ltp - prev) / prev * 100, 1)
-            opnl = round((ltp - h["avg"]) / h["avg"] * 100, 1)
-            val  = ltp * h["qty"]
-            dpnl = (ltp - prev) * h["qty"]
-            port_cur  += val
-            day_gain  += dpnl
-            port_rows.append({
-                "name": h["name"], "symbol": h["symbol"].replace(".NS",""),
-                "ltp": ltp, "dchg": dchg, "opnl": opnl,
-                "qty": h["qty"], "val": val, "dpnl": dpnl,
-            })
-            if dchg > best_chg:
-                best_chg = dchg; best_stock = h["name"]
-            if dchg < worst_chg:
-                worst_chg = dchg; worst_stock = h["name"]
-        except: continue
-
-    port_total_pnl     = round(port_cur - PORTFOLIO_INVESTED, 0)
-    port_total_pnl_pct = round(port_total_pnl / PORTFOLIO_INVESTED * 100, 1) if PORTFOLIO_INVESTED else 0
-    p_icon   = "🟢" if port_total_pnl >= 0 else "🔴"
-    day_icon = "🟢" if day_gain >= 0 else "🔴"
-
-    msg += f"  Invested:      Rs{PORTFOLIO_INVESTED:,.0f}\n"
-    msg += f"  Current Value: Rs{port_cur:,.0f}\n"
-    msg += f"  {p_icon} Overall P&L:  Rs{port_total_pnl:+,.0f} ({port_total_pnl_pct:+.1f}%)\n"
-    msg += f"  {day_icon} Today's Move: Rs{day_gain:+,.0f}\n"
-    if best_stock:  msg += f"  Best today:  {best_stock[:22]} ({best_chg:+.1f}%)\n"
-    if worst_stock: msg += f"  Worst today: {worst_stock[:22]} ({worst_chg:+.1f}%)\n"
-
-    # Holdings needing review
-    attention = sorted(port_rows, key=lambda x: x["opnl"])
-    flagged   = [r for r in attention if r["opnl"] <= -8 or r["opnl"] >= 15]
-    if flagged:
-        msg += "\n  Review these positions:\n"
-        for r in flagged[:5]:
-            ico = "🟢" if r["opnl"] >= 0 else "🔴"
-            msg += f"  {ico} {r['symbol']}: Rs{r['ltp']:.0f} | Today {r['dchg']:+.1f}% | Overall {r['opnl']:+.1f}%\n"
-
-    # ── 3. WATCHLIST POSITIONS STATUS ──────────────
-    wl = _load_watchlist()
-    active_wl = [w for w in wl if w["status"] == "WATCHING"]
-    if active_wl:
-        msg += "\n📋 YOUR TRACKED BUYS:\n"
-        for w in active_wl:
-            try:
-                d = yf.download(w["ticker"], period="1d", interval="1d", progress=False)
-                if isinstance(d.columns, pd.MultiIndex):
-                    d.columns = d.columns.get_level_values(0)
-                if not d.empty:
-                    ltp  = float(d["Close"].iloc[-1])
-                    bp   = float(w["buy_price"])
-                    chg  = round((ltp - bp) / bp * 100, 1)
-                    ico  = "🟢" if chg >= 0 else "🔴"
-                    msg += f"  {ico} {w['symbol']}: Bought Rs{bp:.0f} → Rs{ltp:.0f} ({chg:+.1f}%)"
-                    if w.get("target"): msg += f" | T:Rs{w['target']:.0f}"
-                    if w.get("sl"):     msg += f" | SL:Rs{w['sl']:.0f}"
-                    msg += "\n"
-            except: continue
-
-    # ── 4. MARKET MOVERS TODAY ─────────────────────
-    msg += "\n📈 TOP GAINERS TODAY:\n"
-    movers = []
-    for sym in ALL_STOCKS[:50]:
-        try:
-            d = yf.download(sym, period="2d", interval="1d", progress=False)
+            d = yf.download(ticker, period="2d", interval="1d", progress=False)
             if isinstance(d.columns, pd.MultiIndex):
                 d.columns = d.columns.get_level_values(0)
             if len(d) >= 2:
-                c = float(d["Close"].iloc[-1]); p = float(d["Close"].iloc[-2])
-                movers.append({"symbol": sym.replace(".NS",""),
-                               "change": round((c/p-1)*100,2), "price": round(c,0)})
+                curr = float(d["Close"].iloc[-1])
+                prev = float(d["Close"].iloc[-2])
+                chg  = round((curr - prev) / prev * 100, 2)
+                icon = "🟢" if chg >= 0 else "🔴"
+                msg += f"  {icon} {name}: {curr:,.0f} ({chg:+.2f}%)\n"
+        except: pass
+    msg += "\n"
+
+    # ── 2. YOUR PORTFOLIO P&L ──
+    msg += "💼 PORTFOLIO P&L TODAY:\n"
+    total_curr_val = 0
+    gainers = []
+    losers  = []
+    for h in get_active_portfolio():
+        try:
+            d = yf.download(h["symbol"], period="2d", interval="1d", progress=False)
+            if isinstance(d.columns, pd.MultiIndex):
+                d.columns = d.columns.get_level_values(0)
+            if len(d) < 1: continue
+            ltp  = float(d["Close"].iloc[-1])
+            prev = float(d["Close"].iloc[-2]) if len(d) >= 2 else ltp
+            day_chg   = round((ltp - prev) / prev * 100, 2)
+            total_pnl = round((ltp - h["avg"]) / h["avg"] * 100, 2)
+            curr_val  = ltp * h["qty"]
+            pnl_rs    = round((ltp - h["avg"]) * h["qty"], 0)
+            total_curr_val += curr_val
+            entry = {"name": h["name"], "day_chg": day_chg, "total_pnl": total_pnl,
+                     "ltp": ltp, "pnl_rs": pnl_rs}
+            if day_chg >= 0:
+                gainers.append(entry)
+            else:
+                losers.append(entry)
         except: continue
 
-    movers.sort(key=lambda x: x["change"], reverse=True)
-    for m in movers[:4]:
-        msg += f"  🟢 {m['symbol']} Rs{m['price']:.0f} ({m['change']:+.1f}%)\n"
-    msg += "\n📉 TOP LOSERS TODAY:\n"
-    for m in movers[-4:]:
-        msg += f"  🔴 {m['symbol']} Rs{m['price']:.0f} ({m['change']:+.1f}%)\n"
+    gainers.sort(key=lambda x: x["day_chg"], reverse=True)
+    losers.sort(key=lambda x: x["day_chg"])
 
-    # ── 5. TOMORROW'S SWING PICKS ──────────────────
-    msg += "\n\n🔍 SWING SETUPS FOR TOMORROW:\n"
-    picks = []
-    for sym in ALL_STOCKS[:40]:
+    msg += f"  🏆 Top Gainers Today:\n"
+    for g in gainers[:3]:
+        msg += f"    🟢 {g['name'][:18]}: Rs{g['ltp']:.0f} ({g['day_chg']:+.1f}%) | Overall: {g['total_pnl']:+.1f}%\n"
+    msg += f"  📉 Top Losers Today:\n"
+    for l in losers[:3]:
+        msg += f"    🔴 {l['name'][:18]}: Rs{l['ltp']:.0f} ({l['day_chg']:+.1f}%) | Overall: {l['total_pnl']:+.1f}%\n"
+
+    total_invested = PORTFOLIO_INVESTED
+    port_pnl = round(total_curr_val - total_invested, 0)
+    port_pnl_pct = round((total_curr_val - total_invested) / total_invested * 100, 2) if total_invested > 0 else 0
+    port_icon = "🟢" if port_pnl >= 0 else "🔴"
+    msg += f"\n{port_icon} Portfolio: Rs{total_curr_val:,.0f} | Invested: Rs{total_invested:,.0f}\n"
+    msg += f"  Total P&L: Rs{port_pnl:+,.0f} ({port_pnl_pct:+.2f}%)\n\n"
+
+    # ── 3. TODAY'S RECOMMENDATIONS PERFORMANCE ──
+    global LAST_RECOMMENDATIONS
+    if LAST_RECOMMENDATIONS:
+        msg += "📈 TODAY'S PICKS PERFORMANCE:\n"
+        for rec in LAST_RECOMMENDATIONS:
+            try:
+                sym = rec["symbol"] + ".NS" if not rec["symbol"].endswith(".NS") else rec["symbol"]
+                d = yf.download(sym, period="2d", interval="1d", progress=False)
+                if isinstance(d.columns, pd.MultiIndex):
+                    d.columns = d.columns.get_level_values(0)
+                if len(d) >= 1:
+                    curr_p = float(d["Close"].iloc[-1])
+                    buy_p  = rec["price"]
+                    ret    = round((curr_p - buy_p) / buy_p * 100, 2)
+                    icon   = "🟢" if ret >= 0 else "🔴"
+                    hit_sl = curr_p <= rec.get("sl", buy_p * 0.95)
+                    hit_t1 = curr_p >= rec.get("t1", buy_p * 1.08)
+                    status = "🎯 T1 HIT" if hit_t1 else "🛑 SL HIT" if hit_sl else "⏳ Open"
+                    msg += f"  {icon} {rec['symbol']}: Rs{curr_p:.0f} ({ret:+.1f}%) [{status}]\n"
+            except: continue
+        msg += "\n"
+
+    # ── 4. TOMORROW'S TOP PICKS ──
+    msg += "🔭 TOMORROW'S WATCHLIST (top signals):\n"
+    tomorrow_picks = []
+    for sym in ALL_STOCKS[:60]:
         try:
-            df = yf.download(sym, period="90d", interval="1d", progress=False)
+            df = yf.download(sym, period="120d", interval="1d", progress=False)
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
             if df.empty or len(df) < 30: continue
             df = df.reset_index()
             df = compute_indicators(df)
             score, reasons = score_stock(df)
-            if score >= 3:
+            if score >= 4:
                 price = float(df["Close"].iloc[-1])
-                atr   = _safe(df["ATR"].iloc[-1]) or price * 0.02
-                picks.append({
-                    "symbol": sym.replace(".NS",""), "price": round(price,0),
-                    "score": score, "reasons": reasons[:2],
-                    "t1": round(price + 3*atr, 0), "sl": round(price - 2*atr, 0),
-                })
+                tomorrow_picks.append({"symbol": sym.replace(".NS",""), "score": score,
+                                       "price": price, "reason": reasons[0] if reasons else ""})
         except: continue
 
-    picks.sort(key=lambda x: x["score"], reverse=True)
-    for p in picks[:4]:
-        msg += f"  📈 {p['symbol']} @ Rs{p['price']:.0f} | T:Rs{p['t1']:.0f} SL:Rs{p['sl']:.0f}\n"
-        msg += f"     {', '.join(p['reasons'])}\n"
+    tomorrow_picks.sort(key=lambda x: x["score"], reverse=True)
+    if tomorrow_picks:
+        for p in tomorrow_picks[:4]:
+            msg += f"  ⭐ {p['symbol']} @ Rs{p['price']:.0f} (Score:{p['score']}) — {p['reason'][:50]}\n"
+    else:
+        msg += "  No strong setups detected for tomorrow. Wait for pre-market brief.\n"
 
-    msg += "\n📊 Full analysis: /analyze STOCKNAME"
-    msg += "\n⏰ Market closed. Next brief tomorrow at 9:00 AM IST."
+    msg += f"\n⏰ Next pre-market brief at 9:00 AM IST tomorrow.\n"
+    msg += "Good night! 🌙"
+
     send_telegram_plain(msg)
+    if DB_OK:
+        try: db.save_macro_report({}, msg[:5000])
+        except: pass
     logger.info("EOD summary sent.")
 
 
@@ -1746,6 +2121,10 @@ def deep_analyze(symbol_input):
             icon = "🟢" if n["sentiment"] == "POSITIVE" else "🔴" if n["sentiment"] == "NEGATIVE" else "⚪"
             msg += f"  {icon} [{n['source']}] {n['title'][:70]}\n"
         msg += f"  Sentiment: {pos_n} positive, {neg_n} negative articles\n"
+        # AI Sentiment Summary
+        if stock_news[0].get("ai_summary"):
+            msg += f"\n  🤖 AI Assessment: {stock_news[0]['ai_summary']}\n"
+            msg += f"  Catalyst: {stock_news[0].get('ai_catalyst','?')} | Impact: {stock_news[0].get('timeframe','?')}\n"
     else:
         msg += "  No recent news — quiet period\n"
 
@@ -1805,6 +2184,22 @@ def deep_analyze(symbol_input):
             elif n_10d < -2: sent_score -= 1
     except: pass
 
+    # LAYER 7: PIVOT & RANGE ANALYSIS
+    msg += "\n📐 LAYER 7: PIVOT & RANGE ANALYSIS\n"
+    pivot_v = _safe(L.get("PIVOT"))
+    s1_v = _safe(L.get("S1")); s2_v = _safe(L.get("S2"))
+    r1_v = _safe(L.get("R1")); r2_v = _safe(L.get("R2"))
+    rp_v = _safe(L.get("RANGE_POS"))
+    h52_v = _safe(L.get("HIGH_52W")); l52_v = _safe(L.get("LOW_52W"))
+    if pivot_v:
+        msg += f"  Pivot:  Rs{pivot_v:.2f}\n"
+        msg += f"  R2/R1:  Rs{r2_v:.2f} / Rs{r1_v:.2f}\n" if r1_v and r2_v else ""
+        msg += f"  S1/S2:  Rs{s1_v:.2f} / Rs{s2_v:.2f}\n" if s1_v and s2_v else ""
+    if rp_v is not None:
+        msg += f"  52W Range: {rp_v*100:.0f}% | Low: Rs{l52_v:.0f} | High: Rs{h52_v:.0f}\n" if l52_v and h52_v else ""
+        zone = "Deep Value (bottom 15%)" if rp_v < 0.15 else "Breakout Zone (top 10%)" if rp_v > 0.9 else "Mid Range"
+        msg += f"  Position: {zone}\n"
+
     # ── COMPOSITE SCORE + VERDICT ──────────────────
     total_score = tech_score + f_score + news_score + sent_score
     msg += "\n" + "━" * 32 + "\n"
@@ -1834,6 +2229,14 @@ def deep_analyze(symbol_input):
         msg += f"  SWING: Entry Rs{price:.0f} | Target Rs{price+3*atr:.0f} | SL Rs{price-2*atr:.0f} | Hold 5-15d\n"
         msg += f"  POSITIONAL: Target Rs{price+5*atr:.0f} | SL Rs{price-2.5*atr:.0f} | Hold 1-3m\n"
         msg += f"\n  Quick buy: /buy {clean} {price:.0f} 10 {price-2*atr:.0f} {price+3*atr:.0f}\n"
+
+        # Position sizing
+        atr_val = _safe(L.get("ATR")) or price * 0.02
+        sl_price = round(price - 2 * atr_val, 2)
+        t1_price = round(price + 3 * atr_val, 2)
+        sizing_str = format_position_sizing(price, sl_price, t1_price)
+        if sizing_str:
+            msg += f"\n{sizing_str}"
 
         # Explain WHY to buy
         msg += "\n  WHY BUY:\n"
@@ -1923,25 +2326,213 @@ Be specific with rupee numbers derived from the data. Do not be generic."""
 # TELEGRAM COMMAND HANDLERS
 # ============================================
 
+# ── POSITION SIZING ───────────────────────────────────────────────
+
+
+def mid_morning_check():
+    """Runs at 11:45 AM IST (06:15 UTC) — market update 2.5 hours in."""
+    logger.info("Running mid-morning check (11:45 AM IST)...")
+    t = now_ist()
+    de_time, de_label = now_german()
+    msg  = "☀️ MID-MORNING CHECK\n"
+    msg += f"📅 {t.strftime('%I:%M %p, %d %b %Y')} IST | {de_time.strftime('%I:%M %p')} {de_label}\n"
+    msg += "Market 2.5 hrs in. Quick pulse:\n"
+    msg += "━" * 32 + "\n\n"
+
+    try:
+        nifty = yf.download("^NSEI", period="2d", interval="1d", progress=False)
+        if isinstance(nifty.columns, pd.MultiIndex):
+            nifty.columns = nifty.columns.get_level_values(0)
+        if len(nifty) >= 2:
+            n_curr = float(nifty["Close"].iloc[-1])
+            n_prev = float(nifty["Close"].iloc[-2])
+            n_chg  = round((n_curr - n_prev) / n_prev * 100, 2)
+            icon   = "🟢" if n_chg >= 0 else "🔴"
+            msg += f"{icon} Nifty 50: {n_curr:,.0f} ({n_chg:+.2f}%)\n\n"
+    except: pass
+
+    msg += "💼 PORTFOLIO MOVERS (>3%):\n"
+    found = False
+    for h in get_active_portfolio():
+        try:
+            d = yf.download(h["symbol"], period="2d", interval="1d", progress=False)
+            if isinstance(d.columns, pd.MultiIndex):
+                d.columns = d.columns.get_level_values(0)
+            if len(d) < 2: continue
+            ltp  = float(d["Close"].iloc[-1])
+            prev = float(d["Close"].iloc[-2])
+            day_chg = round((ltp - prev) / prev * 100, 2)
+            if abs(day_chg) >= 3:
+                icon = "🟢" if day_chg >= 0 else "🔴"
+                msg += f"  {icon} {h['name'][:18]}: {day_chg:+.1f}% (Rs{ltp:.0f})\n"
+                found = True
+        except: continue
+    if not found:
+        msg += "  No major portfolio moves yet.\n"
+
+    msg += "\nNext: Mid-day scan at 1:00 PM IST | Pre-close at 3:00 PM IST"
+    check_watchlist_positions()
+    send_telegram_plain(msg)
+    logger.info("Mid-morning check sent.")
+
+
+def pre_close_check():
+    """Runs at 3:00 PM IST (09:30 UTC) — 30 min before market close."""
+    logger.info("Running pre-close check (3:00 PM IST)...")
+    t = now_ist()
+    de_time, de_label = now_german()
+    msg  = "⏰ PRE-CLOSE CHECK\n"
+    msg += f"📅 {t.strftime('%I:%M %p, %d %b %Y')} IST | {de_time.strftime('%I:%M %p')} {de_label}\n"
+    msg += "30 minutes to market close. Portfolio status:\n"
+    msg += "━" * 32 + "\n\n"
+
+    alerts = []
+    holdings_summary = []
+    for h in get_active_portfolio():
+        try:
+            d = yf.download(h["symbol"], period="2d", interval="1d", progress=False)
+            if isinstance(d.columns, pd.MultiIndex):
+                d.columns = d.columns.get_level_values(0)
+            if len(d) < 1: continue
+            ltp  = float(d["Close"].iloc[-1])
+            prev = float(d["Close"].iloc[-2]) if len(d) >= 2 else ltp
+            day_chg   = round((ltp - prev) / prev * 100, 2)
+            total_pnl = round((ltp - h["avg"]) / h["avg"] * 100, 2)
+            curr_val  = round(ltp * h["qty"], 0)
+            pnl_rs    = round(curr_val - h["avg"] * h["qty"], 0)
+            icon = "🟢" if day_chg >= 0 else "🔴"
+            if day_chg <= -2.0:
+                alerts.append(f"🚨 EXIT ALERT: {h['name'][:18]} down {day_chg:.1f}% — consider cutting loss")
+            elif day_chg >= 4.0:
+                alerts.append(f"💰 PROFIT ALERT: {h['name'][:18]} up {day_chg:.1f}% — consider booking partial profit")
+            holdings_summary.append(
+                f"  {icon} {h['name'][:16]}: Rs{ltp:.0f} ({day_chg:+.1f}% day | {total_pnl:+.1f}% overall | P&L: Rs{pnl_rs:+.0f})"
+            )
+        except: continue
+
+    if alerts:
+        msg += "🚨 ACTION ALERTS:\n"
+        for a in alerts:
+            msg += f"{a}\n"
+        msg += "\n"
+
+    msg += "📊 HOLDINGS SNAPSHOT:\n"
+    for line in holdings_summary[:12]:
+        msg += f"{line}\n"
+
+    msg += f"\n⏳ Market closes in 30 min. Review positions carefully.\n"
+    msg += "Use /wpositions to see watchlist tracker status."
+    check_watchlist_positions()
+    send_telegram_plain(msg)
+    logger.info("Pre-close check sent.")
+
+
+def weekly_performance_report():
+    """Runs every Sunday — sends weekly performance summary."""
+    try:
+        stats = get_performance_stats()
+        if not stats:
+            return
+        open_recs = get_open_recommendations()
+        t = now_ist()
+        msg  = f"📊 WEEKLY PERFORMANCE REPORT\n"
+        msg += f"Week ending {t.strftime('%d %b %Y')}\n"
+        msg += f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        msg += f"Win Rate:    {stats['win_rate']}%\n"
+        msg += f"Avg Return:  {stats['avg_return']:+.2f}%\n"
+        msg += f"Total Calls: {stats['total']} | Wins: {stats['wins']} | Losses: {stats['losses']}\n"
+        msg += f"Open Now:    {len(open_recs) if open_recs else 0} positions\n"
+        msg += "View full dashboard on Railway web URL."
+        send_telegram_plain(msg)
+    except Exception as e:
+        logger.error(f"Weekly report error: {e}")
+
+
+def _run_if_trading(fn):
+    if is_trading_day():
+        fn()
+    else:
+        logger.info(f"⏭ Skipping {fn.__name__} — weekend (IST)")
+
+
+def _watchlist_check_if_market_open():
+    if not is_trading_day():
+        return
+    now = now_ist()
+    market_open  = now.replace(hour=9,  minute=15, second=0, microsecond=0)
+    market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    if market_open <= now <= market_close:
+        check_watchlist_positions()
+
+
+def run_scheduler():
+    schedule.every().day.at("03:30").do(lambda: _run_if_trading(premarket_brief))
+    schedule.every().day.at("04:00").do(lambda: _run_if_trading(post_opening_scan))
+    schedule.every().day.at("06:15").do(lambda: _run_if_trading(mid_morning_check))
+    schedule.every().day.at("07:30").do(lambda: _run_if_trading(midday_scan))
+    schedule.every().day.at("09:30").do(lambda: _run_if_trading(pre_close_check))
+    schedule.every().day.at("10:00").do(lambda: _run_if_trading(eod_summary))
+    schedule.every().sunday.at("08:00").do(weekly_performance_report)
+
+    for utc_h in range(3, 11):
+        for utc_m in [0, 15, 30, 45]:
+            total_min = utc_h * 60 + utc_m
+            if total_min < 3*60+45 or total_min > 10*60:
+                continue
+            schedule.every().day.at(f"{utc_h:02d}:{utc_m:02d}").do(_watchlist_check_if_market_open)
+
+    logger.info("⏰ Scheduler started:")
+    logger.info("   03:30 UTC (09:00 IST) — Pre-market brief")
+    logger.info("   04:00 UTC (09:30 IST) — Post-opening scan")
+    logger.info("   06:15 UTC (11:45 IST) — Mid-morning check")
+    logger.info("   07:30 UTC (13:00 IST) — Mid-day alert")
+    logger.info("   09:30 UTC (15:00 IST) — Pre-close check")
+    logger.info("   10:00 UTC (15:30 IST) — EOD summary")
+    logger.info("   Sunday 08:00 UTC — Weekly performance report")
+
+    while True:
+        schedule.run_pending()
+        time.sleep(30)
+
+def format_position_sizing(price, sl, t1, t2=None):
+    if price <= 0 or sl <= 0:
+        return ""
+    risk_per_share = abs(price - sl)
+    if risk_per_share <= 0:
+        return ""
+    risk_pct   = round(risk_per_share / price * 100, 2)
+    reward_t1  = round(abs(t1 - price) / price * 100, 2) if t1 else 0
+    rr         = round(reward_t1 / risk_pct, 1) if risk_pct > 0 else 0
+    qty_5k  = max(1, int(5000  / risk_per_share))
+    qty_15k = max(1, int(15000 / risk_per_share))
+    inv_5k  = round(qty_5k  * price, 0)
+    inv_15k = round(qty_15k * price, 0)
+    lines  = f"  💰 POSITION SIZING:\n"
+    lines += f"     Risk/share: Rs{risk_per_share:.2f} ({risk_pct}% SL) | R:R = 1:{rr}\n"
+    lines += f"     Rs5,000 risk  → {qty_5k} shares  (invest Rs{inv_5k:,.0f})\n"
+    lines += f"     Rs15,000 risk → {qty_15k} shares (invest Rs{inv_15k:,.0f})\n"
+    return lines
+
+
+# ── TELEGRAM COMMANDS ─────────────────────────────────────────────
+
 async def cmd_analyze(update, context):
     if str(update.effective_chat.id) != str(CHAT_ID):
         return
     if not context.args:
         await update.message.reply_text(
-            "Usage: /analyze RELIANCE\n"
-            "Or:    /analyze tata power\n"
-            "Or:    /analyze SUZLON\n\n"
-            "Works with full name, alias, or NSE ticker.\n"
-            "Takes 60-90 seconds for full 6-layer analysis."
+            "Usage: /analyze RELIANCE\nOr: /analyze tata power\n\nTakes 60-90 seconds."
         )
         return
-    symbol = " ".join(context.args)
-    await update.message.reply_text(
-        f"🔍 Analyzing {symbol.upper()}...\n"
-        "Running 6-layer institutional analysis + AI synthesis.\n"
-        "Ready in ~60-90 seconds."
-    )
-    loop = asyncio.get_event_loop()
+    symbol = " ".join(context.args).strip()
+    if symbol.startswith("-"):
+        await update.message.reply_text(
+            "⚠️ That doesn't look like a stock name.\n\n"
+            "Usage: /analyze RELIANCE\nFor macro use: /macro\nFor brief use: /brief"
+        )
+        return
+    await update.message.reply_text(f"🔍 Analyzing {symbol.upper()}...\nReady in ~60-90 seconds.")
+    loop   = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, deep_analyze, symbol)
     for chunk in [result[i:i+4000] for i in range(0, len(result), 4000)]:
         await update.message.reply_text(chunk)
@@ -1964,274 +2555,317 @@ async def cmd_postscan(update, context):
 
 
 async def cmd_wbuy(update, context):
-    """
-    /wbuy SYMBOL PRICE [SL] [TARGET]
-    Mark a stock as bought from a recommendation. Tracked every 15 min.
-    Examples:
-      /wbuy RELIANCE 1450
-      /wbuy TATAPOWER 390 380 420
-    """
     if str(update.effective_chat.id) != str(CHAT_ID):
         return
     args = context.args
     if not args or len(args) < 2:
-        await update.message.reply_text(
-            "Usage: /wbuy SYMBOL PRICE [SL] [TARGET]\n"
-            "Example: /wbuy RELIANCE 1450 1420 1530\n"
-            "         /wbuy TATAPOWER 390\n\n"
-            "I'll track this and alert you when SL or target is hit."
-        )
+        await update.message.reply_text("Usage: /wbuy SYMBOL PRICE [SL] [TARGET]")
         return
     try:
-        symbol = args[0].upper()
-        price  = float(args[1])
-        sl     = float(args[2]) if len(args) >= 3 else round(price * 0.97, 2)
-        target = float(args[3]) if len(args) >= 4 else round(price * 1.05, 2)
-        entry  = add_watchlist_buy(symbol, price, sl=sl, target=target)
+        symbol    = args[0].upper()
+        buy_price = float(args[1])
+        sl        = float(args[2]) if len(args) > 2 else round(buy_price * 0.95, 2)
+        target    = float(args[3]) if len(args) > 3 else round(buy_price * 1.10, 2)
+        add_watchlist_buy(symbol, buy_price, sl=sl, target=target)
         await update.message.reply_text(
-            f"✅ TRACKING: {entry['symbol']}\n"
-            f"  Buy Price: Rs{price:.0f}\n"
-            f"  Stop Loss: Rs{sl:.0f} ({round((sl-price)/price*100,1):+.1f}%)\n"
-            f"  Target:    Rs{target:.0f} ({round((target-price)/price*100,1):+.1f}%)\n"
-            f"  Added: {entry['added_ist']}\n\n"
-            f"I'll check this every 15 min during market hours.\n"
-            f"You'll get alerts for: SL hit, target hit, +5% up, -3% down.\n"
-            f"View all: /wpositions"
+            f"✅ Added: {symbol} @ Rs{buy_price}\n  SL: Rs{sl} | Target: Rs{target}"
         )
     except Exception as e:
-        await update.message.reply_text(f"Error: {e}\nUsage: /wbuy SYMBOL PRICE [SL] [TARGET]")
+        await update.message.reply_text(f"Error: {e}")
 
 
 async def cmd_wpositions(update, context):
-    """
-    /wpositions — Show all tracked watchlist buy positions with live P&L.
-    """
     if str(update.effective_chat.id) != str(CHAT_ID):
         return
-    items = _load_watchlist()
-    if not items:
-        await update.message.reply_text(
-            "No tracked positions.\n"
-            "When the bot recommends a stock and you want to buy,\n"
-            "use /wbuy SYMBOL PRICE to track it."
-        )
+    try:
+        with open(WATCHLIST_FILE) as f:
+            positions = json.load(f)
+    except:
+        positions = []
+    watching = [p for p in positions if p.get("status") == "WATCHING"]
+    if not watching:
+        await update.message.reply_text("No active watchlist positions.")
         return
-
-    msg = "📋 YOUR TRACKED POSITIONS:\n\n"
-    active  = [i for i in items if i["status"] == "WATCHING"]
-    closed  = [i for i in items if i["status"] != "WATCHING"]
-
-    if active:
-        msg += "OPEN:\n"
-        for w in active:
-            try:
-                d = yf.download(w["ticker"], period="1d", interval="1m", progress=False)
-                if isinstance(d.columns, pd.MultiIndex):
-                    d.columns = d.columns.get_level_values(0)
-                ltp = float(d["Close"].iloc[-1]) if not d.empty else float(w["buy_price"])
-            except:
-                ltp = float(w["buy_price"])
-            bp   = float(w["buy_price"])
-            chg  = round((ltp - bp) / bp * 100, 2)
-            ico  = "🟢" if chg >= 0 else "🔴"
-            msg += f"  {ico} {w['symbol']}: Rs{bp:.0f} → Rs{ltp:.0f} ({chg:+.1f}%)\n"
-            if w.get("target"): msg += f"     T: Rs{w['target']:.0f}"
-            if w.get("sl"):     msg += f" | SL: Rs{w['sl']:.0f}"
-            msg += f"\n     Added: {w['added_ist']}\n"
-
-    if closed:
-        msg += "\nCLOSED:\n"
-        for w in closed[-5:]:
-            status_icon = "🎯" if w["status"] == "HIT_TARGET" else "🛑" if w["status"] == "HIT_SL" else "✅"
-            msg += f"  {status_icon} {w['symbol']} @ Rs{w['buy_price']:.0f} — {w['status']}\n"
-
-    msg += "\nTo add: /wbuy SYMBOL PRICE [SL] [TARGET]"
+    msg = "📋 WATCHLIST POSITIONS:\n━━━━━━━━━━━━━━━━━━━━━━\n"
+    for p in watching:
+        try:
+            ltp = get_ltp(p["symbol"]) or 0
+            if not ltp:
+                d = yf.download(p["symbol"] + ".NS", period="1d", interval="1d", progress=False)
+                if isinstance(d.columns, pd.MultiIndex): d.columns = d.columns.get_level_values(0)
+                ltp = float(d["Close"].iloc[-1]) if len(d) >= 1 else 0
+            pnl = round((ltp - p["buy_price"]) / p["buy_price"] * 100, 2) if p.get("buy_price") else 0
+            icon = "🟢" if pnl >= 0 else "🔴"
+            msg += f"{icon} {p['symbol']} | Buy: Rs{p['buy_price']} | Now: Rs{ltp:.0f} ({pnl:+.1f}%)\n"
+            msg += f"   SL: Rs{p.get('sl','?')} | T: Rs{p.get('target','?')} | {p.get('trade_type','')}\n"
+        except:
+            msg += f"  {p['symbol']} @ Rs{p.get('buy_price','?')}\n"
     await update.message.reply_text(msg)
 
 
 async def cmd_wclear(update, context):
-    """
-    /wclear — Remove all closed watchlist positions (keep open ones).
-    """
     if str(update.effective_chat.id) != str(CHAT_ID):
         return
-    items = _load_watchlist()
-    active = [i for i in items if i["status"] == "WATCHING"]
-    _save_watchlist(active)
-    await update.message.reply_text(
-        f"Cleared closed positions. {len(active)} active positions remain.\n"
-        f"View: /wpositions"
-    )
+    try:
+        with open(WATCHLIST_FILE) as f:
+            positions = json.load(f)
+        active = [p for p in positions if p.get("status") == "WATCHING"]
+        with open(WATCHLIST_FILE, "w") as f:
+            json.dump(active, f, indent=2)
+        await update.message.reply_text(f"✅ Cleared. {len(active)} active remaining.")
+    except:
+        await update.message.reply_text("No watchlist file found.")
 
 
-# ============================================
-# SCHEDULER  (Mon–Fri IST only, times in UTC)
-# ============================================
-#
-#  IST 09:00 AM  →  UTC 03:30  — Pre-market brief
-#  IST 09:30 AM  →  UTC 04:00  — Post-opening scan
-#  IST 01:00 PM  →  UTC 07:30  — Mid-day alert
-#  IST 03:30 PM  →  UTC 10:00  — EOD summary (market close)
-#
-#  Every 15 min during market hours (9:15–3:30 IST):
-#    UTC 03:45, 04:00, 04:15 ... 10:00 — Watchlist position check
-#
-# GERMAN TIME REFERENCE (Railway always runs UTC):
-#   CET  (winter, UTC+1): pre-market = 4:30 AM DE
-#   CEST (summer, UTC+2): pre-market = 5:30 AM DE
-# ============================================
-
-def _run_if_trading(fn):
-    if is_trading_day():
-        fn()
-    else:
-        logger.info(f"⏭ Skipping {fn.__name__} — weekend (IST)")
-
-
-def _watchlist_check_if_market_open():
-    """Only run watchlist check during market hours (9:15–3:30 IST)."""
-    if not is_trading_day():
+async def cmd_price(update, context):
+    if str(update.effective_chat.id) != str(CHAT_ID):
         return
-    now = now_ist()
-    market_open  = now.replace(hour=9,  minute=15, second=0, microsecond=0)
-    market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
-    if market_open <= now <= market_close:
-        check_watchlist_positions()
+    if not context.args:
+        await update.message.reply_text("Usage: /price TCS")
+        return
+    sym = resolve_ticker(" ".join(context.args))
+    try:
+        clean = sym.replace(".NS", "")
+        ltp = get_ltp(clean)
+        if not ltp:
+            d = yf.download(sym, period="2d", interval="1d", progress=False)
+            if isinstance(d.columns, pd.MultiIndex): d.columns = d.columns.get_level_values(0)
+            ltp  = float(d["Close"].iloc[-1])
+            prev = float(d["Close"].iloc[-2]) if len(d) >= 2 else ltp
+            chg  = round((ltp - prev) / prev * 100, 2)
+        else:
+            chg = 0
+        icon = "🟢" if chg >= 0 else "🔴"
+        await update.message.reply_text(f"{icon} {clean}: Rs{ltp:.2f} ({chg:+.2f}%)")
+    except Exception as e:
+        await update.message.reply_text(f"Could not fetch {sym}: {e}")
 
 
-def run_scheduler():
-    # ── Daily tasks ───────────────────────────────
-    schedule.every().day.at("03:30").do(lambda: _run_if_trading(premarket_brief))
-    schedule.every().day.at("04:00").do(lambda: _run_if_trading(post_opening_scan))
-    schedule.every().day.at("07:30").do(lambda: _run_if_trading(midday_scan))
-    schedule.every().day.at("10:00").do(lambda: _run_if_trading(eod_summary))
+async def cmd_size(update, context):
+    if str(update.effective_chat.id) != str(CHAT_ID):
+        return
+    args = context.args
+    if not args or len(args) < 2:
+        await update.message.reply_text("Usage: /size PRICE SL [TARGET]\nExample: /size 1328 1251 1443")
+        return
+    try:
+        price = float(args[0])
+        sl    = float(args[1])
+        t1    = float(args[2]) if len(args) > 2 else round(price * 1.08, 2)
+        risk_per_share = abs(price - sl)
+        risk_pct       = round(risk_per_share / price * 100, 2)
+        reward_pct     = round(abs(t1 - price) / price * 100, 2)
+        rr             = round(reward_pct / risk_pct, 1) if risk_pct > 0 else 0
+        msg  = f"📐 POSITION SIZING\n"
+        msg += f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        msg += f"Entry: Rs{price:.2f} | SL: Rs{sl:.2f} ({risk_pct}% risk)\n"
+        msg += f"Target: Rs{t1:.2f} ({reward_pct}%) | R:R = 1:{rr}\n"
+        msg += f"Risk/share: Rs{risk_per_share:.2f}\n"
+        msg += f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        for cap in [2000, 5000, 10000, 15000, 25000, 50000]:
+            qty    = max(1, int(cap / risk_per_share))
+            total  = round(qty * price, 0)
+            loss   = round(qty * risk_per_share, 0)
+            profit = round(qty * abs(t1 - price), 0)
+            msg += f"Rs{cap:,} risk → {qty} shares | Invest Rs{total:,.0f} | Loss Rs{loss:,} | Profit Rs{profit:,}\n"
+        await update.message.reply_text(msg)
+    except Exception as e:
+        await update.message.reply_text(f"Error: {e}")
 
-    # ── Watchlist position checker every 15 min ───
-    # Covers 9:15 AM – 3:30 PM IST = 03:45–10:00 UTC
-    for utc_h in range(3, 11):
-        for utc_m in [0, 15, 30, 45]:
-            # skip times before 03:45 and after 10:00
-            total_min = utc_h * 60 + utc_m
-            if total_min < 3*60+45 or total_min > 10*60:
-                continue
-            schedule.every().day.at(f"{utc_h:02d}:{utc_m:02d}").do(
-                _watchlist_check_if_market_open
+
+async def cmd_performance(update, context):
+    if str(update.effective_chat.id) != str(CHAT_ID):
+        return
+    await update.message.reply_text("📊 Fetching performance stats...")
+    try:
+        stats = get_performance_stats()
+        open_recs = get_open_recommendations()
+        if not stats or stats.get("total", 0) == 0:
+            await update.message.reply_text(
+                f"No closed recommendations yet.\nOpen positions being tracked: {len(open_recs) if open_recs else 0}"
+            )
+            return
+        icon = "🟢" if stats["win_rate"] >= 50 else "🔴"
+        msg  = f"📊 BOT PERFORMANCE\n━━━━━━━━━━━━━━━━━━━━━━\n"
+        msg += f"Total Calls:  {stats['total']}\n"
+        msg += f"Wins:         {stats['wins']} ✅\n"
+        msg += f"Losses:       {stats['losses']} ❌\n"
+        msg += f"Win Rate:     {icon} {stats['win_rate']}%\n"
+        msg += f"Avg Return:   {stats['avg_return']:+.2f}%\n"
+        msg += f"Best Call:    +{stats['best']:.2f}%\n"
+        msg += f"Worst Call:   {stats['worst']:.2f}%\n"
+        msg += f"Open Now:     {len(open_recs) if open_recs else 0}\n"
+        await update.message.reply_text(msg)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Error: {e}")
+
+
+async def cmd_updateportfolio(update, context):
+    if str(update.effective_chat.id) != str(CHAT_ID):
+        return
+    args = context.args
+    if not args or len(args) < 3:
+        await update.message.reply_text(
+            "Usage: /updateportfolio SYMBOL PRICE QTY\nExample: /updateportfolio TATAPOWER 145.50 20"
+        )
+        return
+    try:
+        symbol = args[0].upper().replace(".NS", "")
+        price  = float(args[1])
+        qty    = int(args[2])
+        name   = " ".join(args[3:]) if len(args) > 3 else symbol
+        ok = upsert_holding(symbol, name, qty, price, source="manual")
+        if ok:
+            action = "✅ Updated" if qty > 0 else "🚪 Exited"
+            await update.message.reply_text(f"{action}: {symbol} | Qty: {qty} | Avg: Rs{price:.2f}")
+        else:
+            await update.message.reply_text("❌ Failed. Check Supabase connection.")
+    except Exception as e:
+        await update.message.reply_text(f"Error: {e}")
+
+
+async def cmd_syncportfolio(update, context):
+    if str(update.effective_chat.id) != str(CHAT_ID):
+        return
+    await update.message.reply_text("🔄 Syncing from Groww...")
+    synced = sync_from_groww()
+    if synced:
+        lines = "\n".join([f"  {h['symbol']}: {h['qty']} @ Rs{h['avg']:.2f}" for h in synced[:10]])
+        await update.message.reply_text(f"✅ Synced {len(synced)} holdings:\n{lines}")
+    else:
+        await update.message.reply_text("⚠️ Groww sync failed. Use /updateportfolio to add manually.")
+
+
+async def handle_text_message(update, context):
+    """Interactive buy flow — reply with number after scan to track a buy."""
+    if str(update.effective_chat.id) != str(CHAT_ID):
+        return
+    text    = update.message.text.strip()
+    chat_id = str(update.effective_chat.id)
+
+    if chat_id in PENDING_TRADES:
+        state = PENDING_TRADES[chat_id]
+        if state["step"] == "awaiting_price":
+            try:
+                buy_price = float(text.replace(",","").replace("Rs","").replace("₹","").strip())
+                PENDING_TRADES[chat_id]["buy_price"] = buy_price
+                PENDING_TRADES[chat_id]["step"]      = "awaiting_qty"
+                await update.message.reply_text(
+                    f"Got it — {state['symbol']} @ Rs{buy_price:.2f}\nHow many shares did you buy?"
+                )
+            except:
+                await update.message.reply_text("Please send a valid price. Example: 1328")
+            return
+        if state["step"] == "awaiting_qty":
+            try:
+                qty        = int(text.strip())
+                buy_price  = state["buy_price"]
+                symbol     = state["symbol"]
+                rec        = state.get("rec", {})
+                total_inv  = round(buy_price * qty, 2)
+                sl         = rec.get("sl",  round(buy_price * 0.95, 2))
+                t1         = rec.get("t1",  round(buy_price * 1.08, 2))
+                t2         = rec.get("t2",  round(buy_price * 1.15, 2))
+                hold       = rec.get("hold", "5-15 days")
+                trade_type = rec.get("type", "SWING")
+                add_watchlist_buy(symbol, buy_price, sl=sl, target=t1,
+                                  trade_type=trade_type, reason=f"User buy | qty={qty}")
+                del PENDING_TRADES[chat_id]
+                await update.message.reply_text(
+                    f"✅ TRADE SAVED\n━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"Stock: {symbol} | Buy: Rs{buy_price:.2f} | Qty: {qty}\n"
+                    f"Total: Rs{total_inv:,.2f} | Type: {trade_type}\n"
+                    f"SL: Rs{sl:.2f} | T1: Rs{t1:.2f} | T2: Rs{t2:.2f}\n"
+                    f"I'll alert you when SL or target is hit.\n"
+                    f"Use /wpositions to see all tracked buys."
+                )
+            except:
+                await update.message.reply_text("Please send a valid quantity. Example: 10")
+            return
+
+    if text.isdigit():
+        num = int(text)
+        if 1 <= num <= len(LAST_RECOMMENDATIONS):
+            rec = LAST_RECOMMENDATIONS[num - 1]
+            PENDING_TRADES[chat_id] = {"step": "awaiting_price", "symbol": rec["symbol"], "rec": rec}
+            await update.message.reply_text(
+                f"📈 Selected #{num}: {rec['symbol']}\n"
+                f"Suggested price: Rs{rec['price']:.2f}\n\nWhat price did you buy at?"
+            )
+        elif LAST_RECOMMENDATIONS:
+            await update.message.reply_text(
+                f"Send a number 1–{len(LAST_RECOMMENDATIONS)}, or /wbuy SYMBOL PRICE."
+            )
+        else:
+            await update.message.reply_text(
+                "No recent recommendations. Use /brief or /postscan to generate some."
             )
 
-    logger.info("⏰ Scheduler started (UTC, Mon–Fri IST only):")
-    logger.info("   03:30 UTC (09:00 IST) — Pre-market brief")
-    logger.info("   04:00 UTC (09:30 IST) — Post-opening scan")
-    logger.info("   07:30 UTC (13:00 IST) — Mid-day alert")
-    logger.info("   10:00 UTC (15:30 IST) — EOD summary")
-    logger.info("   Every 15 min 03:45–10:00 UTC — Watchlist position check")
 
-    while True:
-        schedule.run_pending()
-        time.sleep(30)
-
-
-# ============================================
-# MAIN
-# ============================================
+# ── MAIN ──────────────────────────────────────────────────────────
 
 def main():
     t = now_ist()
-    print()
-    print("╔" + "═" * 50 + "╗")
-    print("║" + " 🤖 Market Intelligence Bot v2 ".center(50) + "║")
-    print("║" + f" {t.strftime('%I:%M %p, %d %b %Y')} IST ".center(50) + "║")
-    print("║" + " Full 6-layer analysis | Mon–Fri IST ".center(50) + "║")
-    print("╚" + "═" * 50 + "╝")
-    print()
-
-    # Start scheduler in background
-    threading.Thread(target=run_scheduler, daemon=True).start()
-    print("  ✅ Scheduler running (09:00 / 09:30 / 13:00 / 15:30 IST, Mon–Fri)")
-
-    # Build Telegram app
-    app = Application.builder().token(BOT_TOKEN).build()
-
-    # Core commands (this file)
-    app.add_handler(CommandHandler("analyze",    cmd_analyze))
-    app.add_handler(CommandHandler("a",          cmd_analyze))
-    app.add_handler(CommandHandler("brief",      cmd_brief))
-    app.add_handler(CommandHandler("postscan",   cmd_postscan))
-    app.add_handler(CommandHandler("wbuy",       cmd_wbuy))
-    app.add_handler(CommandHandler("wpositions", cmd_wpositions))
-    app.add_handler(CommandHandler("wp",         cmd_wpositions))  # short alias
-    app.add_handler(CommandHandler("wclear",     cmd_wclear))
-
-    # Import remaining commands from telegram_bot.py
-    try:
-        from telegram_bot import (
-            cmd_start, cmd_help, cmd_price, cmd_scan, cmd_btst, cmd_swing,
-            cmd_buy, cmd_sell, cmd_trades, cmd_history, cmd_stats,
-            cmd_overview, cmd_macro, cmd_alert, cmd_alerts, cmd_clearalerts,
-            check_alerts, check_open_trades, unknown,
-        )
-        app.add_handler(CommandHandler("start",       cmd_start))
-        app.add_handler(CommandHandler("help",        cmd_help))
-        app.add_handler(CommandHandler("price",       cmd_price))
-        app.add_handler(CommandHandler("scan",        cmd_scan))
-        app.add_handler(CommandHandler("btst",        cmd_btst))
-        app.add_handler(CommandHandler("swing",       cmd_swing))
-        app.add_handler(CommandHandler("buy",         cmd_buy))
-        app.add_handler(CommandHandler("sell",        cmd_sell))
-        app.add_handler(CommandHandler("trades",      cmd_trades))
-        app.add_handler(CommandHandler("history",     cmd_history))
-        app.add_handler(CommandHandler("stats",       cmd_stats))
-        app.add_handler(CommandHandler("overview",    cmd_overview))
-        app.add_handler(CommandHandler("macro",       cmd_macro))
-        app.add_handler(CommandHandler("alert",       cmd_alert))
-        app.add_handler(CommandHandler("alerts",      cmd_alerts))
-        app.add_handler(CommandHandler("clearalerts", cmd_clearalerts))
-        app.add_handler(MessageHandler(filters.COMMAND, unknown))
-
-        jq = app.job_queue
-        if jq:
-            jq.run_repeating(check_alerts,       interval=300, first=60)
-            jq.run_repeating(check_open_trades,  interval=600, first=120)
-
-        print("  ✅ All telegram_bot.py commands loaded")
-    except Exception as e:
-        logger.warning(f"telegram_bot.py import failed: {e}")
-        print("  ⚠️  Running with core commands only (analyze/brief/postscan)")
+    de_time, de_label = now_german()
 
     print()
-    print("  ✅ Bot is ONLINE!")
-    print("  📱 /analyze RELIANCE | /brief | /postscan | /wbuy SYMBOL PRICE")
-    print(f"  ⏰ Auto: 09:00 / 09:30 / 13:00 / 15:30 IST (Mon–Fri)")
-    _de_now, _de_label = now_german()
-    _de_sched = ("04:30/05:00/07:30/11:00" if _de_label == "CET" else "05:30/06:00/08:30/12:00")
-    print(f"  🇩🇪 German ({_de_label}): {_de_sched} (pre/scan/mid/EOD)")
+    print("=" * 55)
+    print("  Market Intelligence Bot v3 — STARTING")
+    print(f"  {t.strftime('%I:%M %p, %d %b %Y')} IST | {de_time.strftime('%I:%M %p')} {de_label}")
+    print(f"  {angel_status_line()}")
+    print("=" * 55)
     print()
+    print("  Schedule (IST → UTC):")
+    print("  09:00 → 03:30  Pre-market brief")
+    print("  09:30 → 04:00  Post-opening scan")
+    print("  11:45 → 06:15  Mid-morning check")
+    print("  01:00 → 07:30  Mid-day alert")
+    print("  03:00 → 09:30  Pre-close check")
+    print("  03:30 → 10:00  EOD summary")
+    print()
+
+    sched_thread = threading.Thread(target=run_scheduler, daemon=True)
+    sched_thread.start()
 
     send_telegram_plain(
-        f"🤖 Market Intelligence Bot v2 ONLINE\n"
-        f"⏰ {t.strftime('%I:%M %p, %d %b %Y')} IST\n\n"
-        f"Automated schedule (Mon–Fri IST):\n"
-        f"  09:00 AM — Pre-market brief (before market opens)\n"
-        f"  09:30 AM — Post-opening scan + portfolio check\n"
-        f"  01:00 PM — Mid-day alert (strong signals only)\n"
-        f"  03:30 PM — EOD summary + full portfolio P&L\n"
-        f"  Every 15 min — Watchlist position tracker\n\n"
-        f"On-demand commands:\n"
-        f"  /analyze RELIANCE — Full 6-layer + AI analysis\n"
-        f"  /analyze tata power — Plain names work too\n"
-        f"  /brief — Trigger pre-market brief now\n"
-        f"  /postscan — Trigger opening scan now\n"
-        f"  /wbuy SYMBOL PRICE [SL] [TARGET] — Track a buy\n"
-        f"  /wpositions (or /wp) — See your tracked positions\n"
-        f"  /wclear — Clear closed positions\n"
-        f"  /price TCS — Live price\n"
-        f"  /scan /btst /swing — Quick scans\n"
-        f"  /buy /sell /trades — Paper trading\n\n"
-        f"German times ({now_german()[1]}):\n"
-        f"  {'4:30' if now_german()[1]=='CET' else '5:30'} AM pre-market | "
-        f"{'5:00' if now_german()[1]=='CET' else '6:00'} AM scan | "
-        f"{'11:00' if now_german()[1]=='CET' else '12:00'} PM EOD"
+        f"🤖 Market Intelligence Bot v3 ONLINE\n"
+        f"⏰ {t.strftime('%I:%M %p, %d %b %Y')} IST | {de_time.strftime('%I:%M %p')} {de_label}\n"
+        f"{angel_status_line()}\n\n"
+        f"Schedule (Mon–Fri IST):\n"
+        f"  09:00 AM — Pre-market brief\n"
+        f"  09:30 AM — Post-opening scan\n"
+        f"  11:45 AM — Mid-morning check\n"
+        f"  01:00 PM — Mid-day alert\n"
+        f"  03:00 PM — Pre-close check\n"
+        f"  03:30 PM — EOD summary\n"
+        f"  Every 15 min — Watchlist tracker\n\n"
+        f"New commands:\n"
+        f"  /size PRICE SL TARGET — Position sizing\n"
+        f"  /performance — Win rate & stats\n"
+        f"  /updateportfolio SYMBOL PRICE QTY\n"
+        f"  /syncportfolio — Sync from Groww\n"
+        f"  Reply 1-6 after any scan to track a buy instantly."
     )
 
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("analyze",          cmd_analyze))
+    app.add_handler(CommandHandler("a",                cmd_analyze))
+    app.add_handler(CommandHandler("brief",            cmd_brief))
+    app.add_handler(CommandHandler("postscan",         cmd_postscan))
+    app.add_handler(CommandHandler("wbuy",             cmd_wbuy))
+    app.add_handler(CommandHandler("wpositions",       cmd_wpositions))
+    app.add_handler(CommandHandler("wp",               cmd_wpositions))
+    app.add_handler(CommandHandler("wclear",           cmd_wclear))
+    app.add_handler(CommandHandler("price",            cmd_price))
+    app.add_handler(CommandHandler("size",             cmd_size))
+    app.add_handler(CommandHandler("performance",      cmd_performance))
+    app.add_handler(CommandHandler("perf",             cmd_performance))
+    app.add_handler(CommandHandler("updateportfolio",  cmd_updateportfolio))
+    app.add_handler(CommandHandler("syncportfolio",    cmd_syncportfolio))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+
+    print("  ✅ Bot is ONLINE!")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
