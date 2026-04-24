@@ -11,4 +11,6 @@ ta
 plotly
 numpy
 python-telegram-bot
-supabasesmartapi-python
+supabase
+smartapi-python
+anthropic
