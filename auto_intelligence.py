@@ -2267,57 +2267,102 @@ def deep_analyze(symbol_input):
         msg += "\n⏸ NEUTRAL — No clear edge. Wait for stronger signal.\n"
         msg += f"  Watchlist it. Alert when price reaches Rs{sup:.0f} (support).\n"
 
-    # ── AI SYNTHESIS (Claude full analysis) ───────
+    # ── AI BULL vs BEAR DEBATE + VERDICT ─────────
     if ANTHROPIC_KEY and ANTHROPIC_KEY != "paste_your_sk-ant_key_here":
-        ai_prompt = f"""You are the Chief Investment Officer of a ₹500 crore Indian equity fund with 25 years experience.
-Your analyst team has completed a 6-layer analysis of {clean}. Synthesize this into a decisive recommendation.
+        # Shared data context for both agents
+        stock_context = f"""STOCK: {clean} | PRICE: Rs{price:.2f}
+COMPOSITE SCORE: {total_score} | TECHNICAL: {tech_score} | FUNDAMENTAL: {f_score} | NEWS: {news_score} | SENTIMENT: {sent_score}
+TECHNICAL SIGNALS: {', '.join(tech_reasons[:5])}
+CHART PATTERNS: {', '.join(patterns[:3]) if patterns else 'None'}
+FUNDAMENTALS: PE={pe}, FwdPE={fpe}, ROE={round(roe*100,1) if roe else 'N/A'}%, D/E={de}, RevGrowth={round(rg*100,1) if rg else 'N/A'}%, EPS Growth={round(eg*100,1) if eg else 'N/A'}%
+ANALYST TARGET: Rs{int(target) if target else 'N/A'} ({round((target-price)/price*100,1) if target and price else 'N/A'}% upside) | CONSENSUS: {rec}
+MOMENTUM: 5d={ret_5d:+.1f}% | 20d={ret_20d:+.1f}% | 60d={ret_60d:+.1f}% | vs Nifty={rel_str:+.1f}%
+NEWS: {pos_n} positive, {neg_n} negative | Headlines: {'; '.join(n['title'][:55] for n in stock_news[:3])}
+52W RANGE: Rs{l52:.0f}–Rs{h52:.0f} | Position: {pos_52:.0f}% from low
+KEY LEVELS: Support Rs{sup:.0f} | Resistance Rs{res:.0f} | ATR=Rs{atr:.1f}"""
 
-PRICE: Rs{price:.2f}
-COMPOSITE SCORE: {total_score}/30+
-TECHNICAL SCORE: {tech_score} — Key signals: {', '.join(tech_reasons[:4])}
-CHART PATTERNS: {', '.join(patterns[:3]) if patterns else 'None detected'}
-FUNDAMENTAL SCORE: {f_score} — Key signals: {', '.join(f_signals[:4])}
-PE: {pe}, Forward PE: {fpe}, ROE: {roe*100:.0f if roe else 0}%, D/E: {de}
-Revenue Growth: {rg*100:.1f if rg else 0}%, Earnings Growth: {eg*100:.1f if eg else 0}%
-Analyst Target: Rs{target:.0f if target else 0}, Consensus: {rec}
-MOMENTUM: 5d {ret_5d:+.1f}%, 20d {ret_20d:+.1f}%, 60d {ret_60d:+.1f}%, vs Nifty: {rel_str:+.1f}%
-NEWS SCORE: {news_score} ({pos_n} positive, {neg_n} negative articles)
-RECENT NEWS: {'; '.join(n['title'][:60] for n in stock_news[:3])}
-SENTIMENT SCORE: {sent_score}
-52W POSITION: {pos_52:.0f}% from low
-SUPPORT: Rs{sup:.0f} | RESISTANCE: Rs{res:.0f}
+        # --- BULL ANALYST ---
+        bull_prompt = f"""You are a BULL analyst at an Indian equity fund — your job is to find the STRONGEST reasons to BUY {clean} right now.
+Be aggressive, specific, and use exact rupee numbers from the data. Do NOT hedge or mention risks.
 
-Provide an institutional-grade analysis in this exact format:
+{stock_context}
 
-VERDICT: [STRONG BUY / BUY / HOLD / SELL / STRONG SELL]
+Give exactly 3 specific bull arguments. Format:
+🐂 BULL CASE — {clean}
+1. [Technical reason with exact price levels]
+2. [Fundamental reason with exact numbers]
+3. [Catalyst, news, or momentum reason]
+
+PRICE TARGET: Rs[12-month target]
+ENTRY ZONE: Rs[ideal entry]
+Stop if wrong: Rs[hard stop]"""
+
+        # --- BEAR ANALYST ---
+        bear_prompt = f"""You are a BEAR analyst at an Indian equity fund — your job is to find the STRONGEST reasons to AVOID or SELL {clean} right now.
+Be aggressive, specific, and use exact rupee numbers from the data. Do NOT hedge or mention positives.
+
+{stock_context}
+
+Give exactly 3 specific bear arguments. Format:
+🐻 BEAR CASE — {clean}
+1. [Technical risk with exact price levels]
+2. [Fundamental weakness with exact numbers]
+3. [Macro, sector, or news-based risk]
+
+DOWNSIDE TARGET: Rs[worst case]
+AVOID BELOW: Rs[price that confirms bearish]"""
+
+        # --- ARBITRATOR (FINAL VERDICT) ---
+        arb_prompt = f"""You are the Chief Investment Officer of a ₹500 crore Indian equity fund.
+Your bull and bear analysts have debated {clean}. Now deliver the FINAL institutional verdict.
+
+{stock_context}
+
+After weighing both sides, give this exact format:
+
+⚖️ CIO VERDICT — {clean}
+DECISION: [STRONG BUY / BUY / HOLD / SELL / STRONG SELL]
 CONVICTION: [1-10]/10
-FAIR VALUE: Rs[based on fundamentals]
-12-MONTH TARGET: Rs[based on technicals + fundamentals]
-STOP LOSS: Rs[hard stop based on technical support]
-RISK-REWARD: [X:Y]
-
-BULL CASE (3 specific reasons to BUY):
-1. [most important technical reason with price levels]
-2. [most important fundamental reason with numbers]
-3. [catalyst or news-based reason]
-
-BEAR CASE (3 specific risks):
-1. [biggest chart/technical risk]
-2. [biggest fundamental risk]
-3. [macro or sector risk]
+FAIR VALUE: Rs[DCF/PE-based fair value]
+12M TARGET: Rs[price target]
+STOP LOSS: Rs[hard stop]
+RISK:REWARD = [X:Y]
 
 TRADE PLAN:
-- BTST: Entry Rs?, Target Rs?, SL Rs? (1-2 days)
-- Swing: Entry Rs?, Target Rs?, SL Rs? (5-15 days)
-- Positional: Entry Rs?, Target Rs?, SL Rs? (1-3 months)
+• BTST: Rs{price:.0f} → Target Rs? | SL Rs? (1-2 days)
+• Swing: Rs{price:.0f} → Target Rs? | SL Rs? (5-15 days)
+• Positional: Rs{price:.0f} → Target Rs? | SL Rs? (1-3 months)
 
-ONE-LINE SUMMARY: [The single most important thing an investor must know about this stock right now]
+KEY INSIGHT: [One sentence — the single most important thing about this stock right now]
 
-Be specific with rupee numbers derived from the data. Do not be generic."""
+Be decisive. Use exact numbers. No generic statements."""
 
-        ai_out = ai_call(ai_prompt, max_tokens=1500)
-        if ai_out:
-            msg += f"\n\n🤖 AI INSTITUTIONAL ANALYSIS:\n{ai_out}\n"
+        import concurrent.futures
+        bull_out = bear_out = arb_out = None
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                bull_fut = ex.submit(ai_call, bull_prompt, 600)
+                bear_fut = ex.submit(ai_call, bear_prompt, 600)
+                bull_out = bull_fut.result(timeout=45)
+                bear_out = bear_fut.result(timeout=45)
+        except Exception:
+            pass
+
+        # Run arbitrator after bull+bear complete
+        if bull_out or bear_out:
+            arb_out = ai_call(arb_prompt, 800)
+
+        msg += "\n\n" + "━" * 32
+        msg += "\n🤖 AI ANALYST DEBATE\n"
+        msg += "━" * 32 + "\n"
+        if bull_out:
+            msg += f"\n{bull_out}\n"
+        if bear_out:
+            msg += f"\n{bear_out}\n"
+        if arb_out:
+            msg += f"\n{arb_out}\n"
+        elif bull_out or bear_out:
+            msg += "\n[CIO verdict unavailable — API limit reached]\n"
 
     return msg
 
