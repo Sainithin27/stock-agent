@@ -1233,6 +1233,8 @@ def ai_call(prompt, max_tokens=2500, timeout=90):
                           headers=headers, json=body, timeout=timeout)
         if r.status_code == 200:
             return r.json()["content"][0]["text"]
+        else:
+            logger.warning(f"AI call HTTP {r.status_code}: {r.text[:300]}")
     except Exception as e:
         logger.warning(f"AI call failed: {e}")
     return None
@@ -2363,6 +2365,8 @@ Be decisive. Use exact numbers. No generic statements."""
             msg += f"\n{arb_out}\n"
         elif bull_out or bear_out:
             msg += "\n[CIO verdict unavailable — API limit reached]\n"
+        else:
+            msg += "\n⚠️ AI debate unavailable — check ANTHROPIC_API_KEY or API quota.\n"
 
     return msg
 
@@ -2937,11 +2941,4 @@ def main():
     app.add_handler(CommandHandler("perf",             cmd_performance))
     app.add_handler(CommandHandler("updateportfolio",  cmd_updateportfolio))
     app.add_handler(CommandHandler("syncportfolio",    cmd_syncportfolio))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
-
-    print("  ✅ Bot is ONLINE!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
-
-
-if __name__ == "__main__":
-    main()
+    app.add_handler
