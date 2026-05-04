@@ -2339,20 +2339,20 @@ KEY INSIGHT: [One sentence — the single most important thing about this stock 
 
 Be decisive. Use exact numbers. No generic statements."""
 
-        import concurrent.futures
         bull_out = bear_out = arb_out = None
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-                bull_fut = ex.submit(ai_call, bull_prompt, 600)
-                bear_fut = ex.submit(ai_call, bear_prompt, 600)
-                bull_out = bull_fut.result(timeout=45)
-                bear_out = bear_fut.result(timeout=45)
-        except Exception:
-            pass
-
-        # Run arbitrator after bull+bear complete
-        if bull_out or bear_out:
-            arb_out = ai_call(arb_prompt, 800)
+            bull_out = ai_call(bull_prompt, 600)
+        except Exception as e:
+            logger.warning(f"Bull call failed: {e}")
+        try:
+            bear_out = ai_call(bear_prompt, 600)
+        except Exception as e:
+            logger.warning(f"Bear call failed: {e}")
+        try:
+            if bull_out or bear_out:
+                arb_out = ai_call(arb_prompt, 800)
+        except Exception as e:
+            logger.warning(f"Arb call failed: {e}")
 
         msg += "\n\n" + "━" * 32
         msg += "\n🤖 AI ANALYST DEBATE\n"
