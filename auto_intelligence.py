@@ -2269,9 +2269,61 @@ def deep_analyze(symbol_input):
         msg += "\n⏸ NEUTRAL — No clear edge. Wait for stronger signal.\n"
         msg += f"  Watchlist it. Alert when price reaches Rs{sup:.0f} (support).\n"
 
-    # ── AI BULL vs BEAR DEBATE + VERDICT ─────────
-    if ANTHROPIC_KEY and ANTHROPIC_KEY != "paste_your_sk-ant_key_here":
-        # Shared data context for both agents
+    # Return msg + ai_data dict for separate debate call
+    ai_data = {
+        "clean": clean, "price": price, "total_score": total_score,
+        "tech_score": tech_score, "f_score": f_score,
+        "news_score": news_score, "sent_score": sent_score,
+        "tech_reasons": tech_reasons, "patterns": patterns,
+        "pe": pe, "fpe": fpe, "roe": roe, "de": de,
+        "rg": rg, "eg": eg, "target": target, "rec": rec,
+        "ret_5d": ret_5d, "ret_20d": ret_20d, "ret_60d": ret_60d,
+        "rel_str": rel_str, "pos_n": pos_n, "neg_n": neg_n,
+        "stock_news": stock_news, "l52": l52, "h52": h52,
+        "pos_52": pos_52, "sup": sup, "res": res, "atr": atr,
+    }
+    return msg, ai_data
+
+
+def deep_analyze_split(symbol_input):
+    """Wrapper that calls deep_analyze and returns (msg, ai_data)."""
+    return deep_analyze(symbol_input)
+
+
+def run_ai_debate(ai_data):
+    """Run the Bull/Bear/CIO AI debate using pre-collected stock data. Returns debate string."""
+    try:
+        clean       = ai_data["clean"]
+        price       = ai_data["price"]
+        total_score = ai_data["total_score"]
+        tech_score  = ai_data["tech_score"]
+        f_score     = ai_data["f_score"]
+        news_score  = ai_data["news_score"]
+        sent_score  = ai_data["sent_score"]
+        tech_reasons= ai_data["tech_reasons"]
+        patterns    = ai_data["patterns"]
+        pe          = ai_data["pe"]
+        fpe         = ai_data["fpe"]
+        roe         = ai_data["roe"]
+        de          = ai_data["de"]
+        rg          = ai_data["rg"]
+        eg          = ai_data["eg"]
+        target      = ai_data["target"]
+        rec         = ai_data["rec"]
+        ret_5d      = ai_data["ret_5d"]
+        ret_20d     = ai_data["ret_20d"]
+        ret_60d     = ai_data["ret_60d"]
+        rel_str     = ai_data["rel_str"]
+        pos_n       = ai_data["pos_n"]
+        neg_n       = ai_data["neg_n"]
+        stock_news  = ai_data["stock_news"]
+        l52         = ai_data["l52"]
+        h52         = ai_data["h52"]
+        pos_52      = ai_data["pos_52"]
+        sup         = ai_data["sup"]
+        res         = ai_data["res"]
+        atr         = ai_data["atr"]
+
         stock_context = f"""STOCK: {clean} | PRICE: Rs{price:.2f}
 COMPOSITE SCORE: {total_score} | TECHNICAL: {tech_score} | FUNDAMENTAL: {f_score} | NEWS: {news_score} | SENTIMENT: {sent_score}
 TECHNICAL SIGNALS: {', '.join(tech_reasons[:5])}
@@ -2283,92 +2335,58 @@ NEWS: {pos_n} positive, {neg_n} negative | Headlines: {'; '.join(n['title'][:55]
 52W RANGE: Rs{l52:.0f}–Rs{h52:.0f} | Position: {pos_52:.0f}% from low
 KEY LEVELS: Support Rs{sup:.0f} | Resistance Rs{res:.0f} | ATR=Rs{atr:.1f}"""
 
-        # --- BULL ANALYST ---
-        bull_prompt = f"""You are a BULL analyst at an Indian equity fund — your job is to find the STRONGEST reasons to BUY {clean} right now.
-Be aggressive, specific, and use exact rupee numbers from the data. Do NOT hedge or mention risks.
+        bull_prompt = f"""You are a BULL analyst at an Indian equity fund. Find the STRONGEST reasons to BUY {clean} right now.
+Be aggressive, specific, use exact rupee numbers. Do NOT mention risks.
 
 {stock_context}
 
-Give exactly 3 specific bull arguments. Format:
+Format:
 🐂 BULL CASE — {clean}
 1. [Technical reason with exact price levels]
 2. [Fundamental reason with exact numbers]
-3. [Catalyst, news, or momentum reason]
+3. [Catalyst or momentum reason]
+PRICE TARGET: Rs? | ENTRY ZONE: Rs? | STOP: Rs?"""
 
-PRICE TARGET: Rs[12-month target]
-ENTRY ZONE: Rs[ideal entry]
-Stop if wrong: Rs[hard stop]"""
-
-        # --- BEAR ANALYST ---
-        bear_prompt = f"""You are a BEAR analyst at an Indian equity fund — your job is to find the STRONGEST reasons to AVOID or SELL {clean} right now.
-Be aggressive, specific, and use exact rupee numbers from the data. Do NOT hedge or mention positives.
+        bear_prompt = f"""You are a BEAR analyst at an Indian equity fund. Find the STRONGEST reasons to AVOID {clean} right now.
+Be aggressive, specific, use exact rupee numbers. Do NOT mention positives.
 
 {stock_context}
 
-Give exactly 3 specific bear arguments. Format:
+Format:
 🐻 BEAR CASE — {clean}
 1. [Technical risk with exact price levels]
 2. [Fundamental weakness with exact numbers]
-3. [Macro, sector, or news-based risk]
+3. [Macro or sector risk]
+DOWNSIDE TARGET: Rs? | AVOID BELOW: Rs?"""
 
-DOWNSIDE TARGET: Rs[worst case]
-AVOID BELOW: Rs[price that confirms bearish]"""
-
-        # --- ARBITRATOR (FINAL VERDICT) ---
-        arb_prompt = f"""You are the Chief Investment Officer of a ₹500 crore Indian equity fund.
-Your bull and bear analysts have debated {clean}. Now deliver the FINAL institutional verdict.
+        arb_prompt = f"""You are the CIO of a ₹500 crore Indian equity fund. Give the FINAL verdict on {clean}.
 
 {stock_context}
 
-After weighing both sides, give this exact format:
-
 ⚖️ CIO VERDICT — {clean}
-DECISION: [STRONG BUY / BUY / HOLD / SELL / STRONG SELL]
+DECISION: [STRONG BUY/BUY/HOLD/SELL/STRONG SELL]
 CONVICTION: [1-10]/10
-FAIR VALUE: Rs[DCF/PE-based fair value]
-12M TARGET: Rs[price target]
-STOP LOSS: Rs[hard stop]
-RISK:REWARD = [X:Y]
+FAIR VALUE: Rs?
+12M TARGET: Rs?
+STOP LOSS: Rs?
+RISK:REWARD = ?:?
+SWING TRADE: Entry Rs{price:.0f} → Target Rs? | SL Rs? (5-15 days)
+KEY INSIGHT: [One sentence — most important thing to know right now]"""
 
-TRADE PLAN:
-• BTST: Rs{price:.0f} → Target Rs? | SL Rs? (1-2 days)
-• Swing: Rs{price:.0f} → Target Rs? | SL Rs? (5-15 days)
-• Positional: Rs{price:.0f} → Target Rs? | SL Rs? (1-3 months)
+        bull_out = ai_call(bull_prompt, 400)
+        bear_out = ai_call(bear_prompt, 400)
+        arb_out  = ai_call(arb_prompt, 500) if (bull_out or bear_out) else None
 
-KEY INSIGHT: [One sentence — the single most important thing about this stock right now]
-
-Be decisive. Use exact numbers. No generic statements."""
-
-        bull_out = bear_out = arb_out = None
-        try:
-            bull_out = ai_call(bull_prompt, 600)
-        except Exception as e:
-            logger.warning(f"Bull call failed: {e}")
-        try:
-            bear_out = ai_call(bear_prompt, 600)
-        except Exception as e:
-            logger.warning(f"Bear call failed: {e}")
-        try:
-            if bull_out or bear_out:
-                arb_out = ai_call(arb_prompt, 800)
-        except Exception as e:
-            logger.warning(f"Arb call failed: {e}")
-
-        msg += "\n\n" + "━" * 32
-        msg += "\n🤖 AI ANALYST DEBATE\n"
-        msg += "━" * 32 + "\n"
-        if bull_out:
-            msg += f"\n{bull_out}\n"
-        if bear_out:
-            msg += f"\n{bear_out}\n"
-        if arb_out:
-            msg += f"\n{arb_out}\n"
-        elif bull_out or bear_out:
-            msg += "\n[CIO verdict unavailable — API limit reached]\n"
-        else:
-            msg += "\n⚠️ AI debate unavailable — check ANTHROPIC_API_KEY or API quota.\n"
-
-    return msg
+        debate = "━" * 32 + "\n🤖 AI ANALYST DEBATE\n" + "━" * 32 + "\n"
+        if bull_out: debate += f"\n{bull_out}\n"
+        if bear_out: debate += f"\n{bear_out}\n"
+        if arb_out:  debate += f"\n{arb_out}\n"
+        if not (bull_out or bear_out):
+            debate += "\n⚠️ AI debate failed — check Railway logs for API error.\n"
+        return debate
+    except Exception as e:
+        logger.warning(f"run_ai_debate error: {e}")
+        return f"⚠️ AI debate error: {e}"
 
 
 # ============================================
@@ -2581,10 +2599,22 @@ async def cmd_analyze(update, context):
         )
         return
     await update.message.reply_text(f"🔍 Analyzing {symbol.upper()}...\nReady in ~60-90 seconds.")
-    loop   = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, deep_analyze, symbol)
+    loop = asyncio.get_event_loop()
+
+    # Step 1: Run the main analysis (no AI calls) — fast
+    result, ai_data = await loop.run_in_executor(None, deep_analyze_split, symbol)
+
+    # Step 2: Send main analysis immediately
     for chunk in [result[i:i+4000] for i in range(0, len(result), 4000)]:
         await update.message.reply_text(chunk)
+
+    # Step 3: Run AI debate separately and send as second message
+    if ai_data and ANTHROPIC_KEY and ANTHROPIC_KEY != "paste_your_sk-ant_key_here":
+        await update.message.reply_text("🤖 Running AI analyst debate...")
+        debate = await loop.run_in_executor(None, run_ai_debate, ai_data)
+        if debate:
+            for chunk in [debate[i:i+4000] for i in range(0, len(debate), 4000)]:
+                await update.message.reply_text(chunk)
 
 
 async def cmd_brief(update, context):
@@ -2941,4 +2971,11 @@ def main():
     app.add_handler(CommandHandler("perf",             cmd_performance))
     app.add_handler(CommandHandler("updateportfolio",  cmd_updateportfolio))
     app.add_handler(CommandHandler("syncportfolio",    cmd_syncportfolio))
-    app.add_handler
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+
+    print("  ✅ Bot is ONLINE!")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
