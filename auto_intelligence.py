@@ -1278,7 +1278,7 @@ def premarket_brief():
     crude_chg = 0.0; usd_inr = 0.0
     for name, sym in global_map.items():
         try:
-            d = yf.download(sym, period="3d", interval="1d", progress=False)
+            d = yf.download(sym, period="3d", interval="1d", progress=False, timeout=8)
             if isinstance(d.columns, pd.MultiIndex):
                 d.columns = d.columns.get_level_values(0)
             if len(d) >= 2:
@@ -1382,7 +1382,7 @@ def premarket_brief():
     try:
         for h in get_active_portfolio()[:15]:   # top 15 for speed in pre-market
             try:
-                d = yf.download(h["symbol"], period="2d", interval="1d", progress=False)
+                d = yf.download(h["symbol"], period="2d", interval="1d", progress=False, timeout=8)
                 if isinstance(d.columns, pd.MultiIndex):
                     d.columns = d.columns.get_level_values(0)
                 if len(d) >= 1:
@@ -1415,9 +1415,10 @@ def premarket_brief():
     msg += "\n🔍 TOP STOCKS TO WATCH TODAY:\n"
     picks = []
 
-    for sym in ALL_STOCKS[:40]:
+    for sym in ALL_STOCKS[:20]:   # reduced from 40 to 20 for speed
         try:
-            df = yf.download(sym, period="120d", interval="1d", progress=False)
+            df = yf.download(sym, period="120d", interval="1d", progress=False,
+                             timeout=8)
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
             if df.empty or len(df) < 30: continue
@@ -1431,24 +1432,9 @@ def premarket_brief():
             atr   = _safe(df["ATR"].iloc[-1]) or price * 0.02
             rsi   = _safe(df["RSI"].iloc[-1])
 
-            # Weekly trend check
-            wk_ok = True
-            try:
-                wk = yf.download(sym, period="6mo", interval="1wk", progress=False)
-                if isinstance(wk.columns, pd.MultiIndex):
-                    wk.columns = wk.columns.get_level_values(0)
-                if len(wk) >= 8:
-                    wk_e8  = float(wk["Close"].ewm(span=8).mean().iloc[-1])
-                    wk_e21 = float(wk["Close"].ewm(span=21).mean().iloc[-1])
-                    if wk_e8 < wk_e21 and score < 5:
-                        wk_ok = False
-            except: pass
-            if not wk_ok: continue
-
-            # Fetch stock-specific news
-            stock_news = fetch_stock_news(clean)
-            news_sent  = sum(1 for n in stock_news if n["sentiment"] == "POSITIVE") - \
-                         sum(1 for n in stock_news if n["sentiment"] == "NEGATIVE")
+            # Skip weekly check to save time
+            stock_news = []
+            news_sent  = 0
 
             # Determine trade type
             if score >= 5:
