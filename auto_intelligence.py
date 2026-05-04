@@ -1227,7 +1227,7 @@ def ai_call(prompt, max_tokens=2500, timeout=90):
     try:
         headers = {"x-api-key": ANTHROPIC_KEY, "content-type": "application/json",
                    "anthropic-version": "2023-06-01"}
-        body = {"model": "claude-sonnet-4-6", "max_tokens": max_tokens,
+        body = {"model": "claude-sonnet-4-5", "max_tokens": max_tokens,
                 "messages": [{"role": "user", "content": prompt}]}
         r = requests.post("https://api.anthropic.com/v1/messages",
                           headers=headers, json=body, timeout=timeout)
