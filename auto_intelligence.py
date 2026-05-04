@@ -2847,11 +2847,40 @@ async def handle_text_message(update, context):
             )
 
 
+# ── DASHBOARD SERVER (runs in background thread) ──────────────────
+
+def _start_dashboard_server():
+    """Start a minimal HTTP server on Railway's PORT so the web process stays alive."""
+    try:
+        from http.server import HTTPServer, BaseHTTPRequestHandler
+        port = int(os.getenv("PORT", 8080))
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass  # silence access logs
+            def do_GET(self):
+                body = b"<html><body><h2>Stock Intelligence Bot is ONLINE</h2><p>Telegram bot is running. Dashboard coming soon.</p></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("0.0.0.0", port), _Handler)
+        logger.info(f"Dashboard HTTP server listening on port {port}")
+        server.serve_forever()
+    except Exception as e:
+        logger.warning(f"Dashboard server failed to start: {e}")
+
+
 # ── MAIN ──────────────────────────────────────────────────────────
 
 def main():
     t = now_ist()
     de_time, de_label = now_german()
+
+    # Start HTTP server in background (Railway requires a web process to bind PORT)
+    dash_thread = threading.Thread(target=_start_dashboard_server, daemon=True)
+    dash_thread.start()
 
     print()
     print("=" * 55)
