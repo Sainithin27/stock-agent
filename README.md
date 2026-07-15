@@ -5,6 +5,23 @@ Built with Groww API + Claude AI + Technical Analysis.
 
 ---
 
+## 🤔 What is This?
+
+**AI Stock Portfolio Agent** is a multi-phase, AI-driven investment assistant built for Indian retail investors. It connects to your Groww brokerage account and combines live portfolio data, AI-powered fundamental research, macro-economic analysis, and technical trading signals into a single unified advisor.
+
+**In plain terms:** You point it at your portfolio and it tells you what to buy, hold, or sell — and why.
+
+### Key capabilities:
+- **Live portfolio tracking** — Pulls your actual holdings and P&L from Groww in real time
+- **AI stock research** — Uses Claude AI to analyze company fundamentals and rate stocks Buy/Hold/Sell
+- **Macro awareness** — Monitors news, FII/DII flows, and global indices that affect Indian markets
+- **Technical signals** — Computes RSI, MACD, Bollinger Bands and flags swing trade opportunities
+- **Master advisor** — Combines all of the above into a single daily recommendation report
+
+Built for the Indian market (NSE/BSE) using Python, with support for both equity and mutual fund portfolios.
+
+---
+
 ## 📂 Project Structure
 
 ```
